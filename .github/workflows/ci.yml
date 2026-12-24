@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-groups --locked
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Format check (ruff)
+        run: uv run ruff format --check .
+
+      - name: Type check (mypy strict)
+        run: uv run python -m mypy src tests
+
+      - name: Run unit and integration tests with coverage gate
+        run: uv run python -m pytest -W default --cov=agent_platform --cov-report=term-missing --cov-fail-under=92
+
+      - name: CLI smoke checks
+        run: |
+          uv run agent-platform --version
+          uv run agent-platform --check-config | uv run python -m json.tool > /dev/null
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform init-db --seed-demo-tenants
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform create-key --tenant acme --role operator --mode test --json | uv run python -m json.tool > /dev/null
