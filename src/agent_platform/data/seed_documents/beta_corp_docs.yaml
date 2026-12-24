@@ -1,0 +1,12 @@
+tenant_id: beta-corp
+documents:
+  - doc_id: seed_beta_sovereign
+    title: Beta Corp Sovereign Cloud Architecture Note
+    source: beta-corp/architecture/sovereign_cloud.md
+    trust_level: verified_internal
+    content: |
+      # Beta Corp Sovereign AI Strategy
+      ## Deployment Footprint
+      Beta Corp operates exclusively in European Union regions with zero data retention on third-party inference endpoints.
+      ## Commercial Pipeline
+      Project Helios represents Beta Corp's flagship 2026 sovereign cloud rollout across Germany and Sweden.

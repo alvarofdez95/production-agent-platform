@@ -1,0 +1,22 @@
+tenant_id: acme
+documents:
+  - doc_id: seed_acme_sla
+    title: Acme Enterprise SLA and Credit Policy
+    source: acme/policies/sla_credit_policy.md
+    trust_level: verified_internal
+    content: |
+      # Acme Enterprise SLA Policy
+      ## Availability Target
+      Production AI platform uptime commitment is 99.9% monthly in AWS eu-west-1.
+      ## SLA Credit Notes
+      Customers experiencing verified downtime above 45 minutes qualify for a credit note up to 500 EUR subject to mandatory operator approval under HITL governance.
+  - doc_id: seed_acme_eu_ai
+    title: Acme EU AI Act and GDPR Governance Handbook
+    source: acme/compliance/eu_governance.md
+    trust_level: verified_internal
+    content: |
+      # EU Governance Controls at Acme
+      ## Transparency and Logging
+      All AI-assisted outputs include an EU AI Act Art. 50 transparency notice and immutable SHA-256 hash-chained audit logs aligned with Art. 12.
+      ## Data Erasure
+      GDPR Art. 17 erasure physically removes document chunks and embeddings and returns a signed ErasureReceipt with zero remaining vectors.
