@@ -65,6 +65,7 @@ exclude = [
 [tool.hatch.build.targets.wheel.force-include]
 "src/agent_platform/data" = "agent_platform/data"
 "src/agent_platform/api/static" = "agent_platform/api/static"
+"evaluation/suite.json" = "agent_platform/data/eval_suite.json"
 
 [tool.ruff]
 line-length = 100

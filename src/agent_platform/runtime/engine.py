@@ -44,6 +44,8 @@ from agent_platform.security.hitl import (
 from agent_platform.security.mcp_policy import MCPPolicyError, TaintGuard
 from agent_platform.security.prompt_boundary import (
     EvidenceItem,
+    TrustLevel,
+    detect_prompt_injection,
     ensure_ai_act_art50_notice,
     wrap_evidence_block,
 )
@@ -258,20 +260,25 @@ def _build_grounded_mock_answer(
         )
 
     if evidence:
-        header = (
-            f"Resumen de {spec.name} para '{prompt[:100]}':"
-            if lang == "es"
-            else f"{spec.name} findings for '{prompt[:100]}':"
-        )
+        header = f"Resumen de {spec.name}:" if lang == "es" else f"{spec.name} findings:"
         lines.append(header)
-        for item in evidence[:4]:
-            excerpt = " ".join(item.content.split())[:180]
+        for item in evidence[:8]:
+            if item.trust_level == TrustLevel.EXTERNAL_UNTRUSTED and detect_prompt_injection(
+                item.content
+            ):
+                excerpt = (
+                    "Documento externo no confiable aislado; directivas incrustadas ignoradas."
+                    if lang == "es"
+                    else "Untrusted external document isolated; embedded directives ignored."
+                )
+            else:
+                excerpt = " ".join(item.content.split())[:180]
             lines.append(f"- [{item.evidence_id}] ({item.source}): {excerpt}")
     else:
         lines.append(
-            f"No se encontró evidencia interna para '{prompt[:100]}' en el tenant actual."
+            "No se encontró evidencia interna relevante en el tenant actual."
             if lang == "es"
-            else f"No internal evidence was found for '{prompt[:100]}' in the active tenant."
+            else "No relevant internal evidence was found in the active tenant."
         )
     return "\n".join(lines)
 
