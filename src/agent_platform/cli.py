@@ -117,6 +117,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON output.",
     )
 
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Start the FastAPI control plane server with Uvicorn.",
+    )
+    serve_parser.add_argument("--host", default=None, help="Bind host override.")
+    serve_parser.add_argument("--port", type=int, default=None, help="Bind port override.")
+    serve_parser.add_argument(
+        "--seed-demo",
+        action="store_true",
+        help="Seed demo tenants, business SQL rows, and synthetic KB documents on startup.",
+    )
+
     return parser
 
 
@@ -267,6 +279,23 @@ def _cmd_cost_report(
         backend.close()
 
 
+def _cmd_serve(*, host: str | None, port: int | None, seed_demo: bool) -> int:
+    import uvicorn
+
+    from agent_platform.api import create_app
+
+    clear_settings_cache()
+    settings = get_settings()
+    app = create_app(settings=settings, seed_demo_data=seed_demo)
+    uvicorn.run(
+        app,
+        host=host or settings.host,
+        port=port or settings.port,
+        log_level=settings.log_level.lower(),
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning process exit status."""
     parser = _build_parser()
@@ -301,6 +330,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             tenant_id=str(args.tenant),
             period=period,
             as_json=bool(args.as_json),
+        )
+
+    if args.command == "serve":
+        return _cmd_serve(
+            host=str(args.host) if args.host else None,
+            port=int(args.port) if args.port is not None else None,
+            seed_demo=bool(args.seed_demo),
         )
 
     parser.print_help()

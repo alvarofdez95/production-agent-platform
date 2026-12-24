@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Production Agent Platform Console</title>
+  <link rel="stylesheet" href="/console/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>Production Agent Platform</h1>
+        <p class="subtitle">Multi-Tenant Control Plane · SSE · HITL · FinOps</p>
+      </div>
+    </div>
+    <form id="auth-form" class="auth-bar" autocomplete="off">
+      <label class="sr-only" for="api-key-input">API Key</label>
+      <input
+        id="api-key-input"
+        type="password"
+        placeholder="pap_live_... (in-memory only)"
+        autocomplete="off"
+        required
+      >
+      <button type="submit" id="connect-btn" class="btn-primary">Connect</button>
+      <button type="button" id="disconnect-btn" class="btn-secondary" hidden>Disconnect</button>
+    </form>
+  </header>
+
+  <section id="identity-bar" class="identity-bar" hidden>
+    <span id="identity-badge" class="badge"></span>
+    <span id="status-message" class="status-text">Ready</span>
+  </section>
+
+  <main class="layout">
+    <section class="panel panel-main">
+      <h2>Live Agent Runner (SSE)</h2>
+      <form id="run-form" class="stack">
+        <div class="form-row">
+          <label class="field">
+            <span>Agent</span>
+            <select id="agent-select"></select>
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <select id="model-select"></select>
+          </label>
+          <label class="field field-small">
+            <span>Language</span>
+            <select id="lang-select">
+              <option value="es">ES</option>
+              <option value="en">EN</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Prompt</span>
+          <textarea
+            id="prompt-input"
+            rows="3"
+            placeholder="Ejemplo: Analiza las ventas Q4 y la política SLA de Acme..."
+            required
+          ></textarea>
+        </label>
+        <div class="actions">
+          <button type="submit" id="run-btn" class="btn-primary" disabled>Run Stream</button>
+          <button type="button" id="refresh-btn" class="btn-secondary" disabled>Refresh Inbox &amp; Cost</button>
+        </div>
+      </form>
+
+      <div class="section-block">
+        <h3>Execution Timeline</h3>
+        <ul id="timeline-list" class="timeline"></ul>
+      </div>
+
+      <div class="section-block">
+        <h3>Agent Output</h3>
+        <pre id="answer-output" class="output-box">Authenticate with a tenant API key to run governed agents.</pre>
+      </div>
+    </section>
+
+    <aside class="panel panel-side">
+      <div class="section-block">
+        <h2>Evidence Citations [E#]</h2>
+        <div id="citations-list" class="card-list">
+          <p class="muted">Citations from the latest run appear here.</p>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <h2>HITL Approval Inbox</h2>
+        <div id="approvals-list" class="card-list">
+          <p class="muted">No pending approvals.</p>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <h2>Tenant Cost &amp; Quota (Day)</h2>
+        <div id="cost-summary" class="cost-box">
+          <p class="muted">Sign in as tenant_admin to inspect detailed cost ledger metrics.</p>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/console/app.js" defer></script>
+</body>
+</html>
