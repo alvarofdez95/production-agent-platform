@@ -36,6 +36,9 @@ jobs:
       - name: Run unit and integration tests with coverage gate
         run: uv run python -m pytest -W default --cov=agent_platform --cov-report=term-missing --cov-fail-under=92
 
+      - name: Run continuous evaluation gate (quality, security, HITL, cost)
+        run: uv run agent-platform-eval --fail-under-quality 0.95 --require-zero-security-leaks --max-suite-cost-usd 0.50
+
       - name: CLI smoke checks
         run: |
           uv run agent-platform --version
