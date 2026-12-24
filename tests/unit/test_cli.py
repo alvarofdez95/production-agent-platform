@@ -105,6 +105,19 @@ def test_cli_init_db_print_ddl_and_create_key(
     assert main(["create-key", "--tenant", "INVALID TENANT!", "--role", "viewer"]) == 1
     assert "Error:" in capsys.readouterr().err
 
+    # Cost report JSON and text modes
+    assert main(["cost-report", "--tenant", "acme", "--period", "day", "--json"]) == 0
+    report_payload = json.loads(capsys.readouterr().out)
+    assert report_payload["tenant_id"] == "acme"
+    assert report_payload["period"] == "day"
+    assert report_payload["total_cost_micro_usd"] == 0
+
+    assert main(["cost-report", "--tenant", "acme", "--period", "month"]) == 0
+    assert "Tenant:   acme (month)" in capsys.readouterr().out
+
+    assert main(["cost-report", "--tenant", "INVALID TENANT!"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
     # No args prints help and exits 0
     assert main([]) == 0
     assert "usage: agent-platform" in capsys.readouterr().out

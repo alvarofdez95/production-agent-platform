@@ -487,6 +487,59 @@ class CostLedgerRepository:
                 )
         return int(row["total"]) if row is not None else 0
 
+    def list_entries(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime | None = None,
+        limit: int = 500,
+    ) -> list[CostLedgerEntry]:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            if since is None:
+                rows = session.fetchall(
+                    """
+                    SELECT entry_id, run_id, tenant_id, agent_id, provider, model,
+                           input_tokens, output_tokens, cached_tokens, cost_micro_usd,
+                           latency_ms, was_fallback, created_at
+                    FROM cost_ledger
+                    WHERE tenant_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (session.tenant_id, limit),
+                )
+            else:
+                rows = session.fetchall(
+                    """
+                    SELECT entry_id, run_id, tenant_id, agent_id, provider, model,
+                           input_tokens, output_tokens, cached_tokens, cost_micro_usd,
+                           latency_ms, was_fallback, created_at
+                    FROM cost_ledger
+                    WHERE tenant_id = ? AND created_at >= ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (session.tenant_id, since.isoformat(), limit),
+                )
+        return [
+            CostLedgerEntry(
+                entry_id=str(row["entry_id"]),
+                run_id=str(row["run_id"]),
+                tenant_id=str(row["tenant_id"]),
+                agent_id=str(row["agent_id"]),
+                provider=str(row["provider"]),
+                model=str(row["model"]),
+                input_tokens=int(row["input_tokens"]),
+                output_tokens=int(row["output_tokens"]),
+                cached_tokens=int(row["cached_tokens"]),
+                cost_micro_usd=int(row["cost_micro_usd"]),
+                latency_ms=int(row["latency_ms"]),
+                was_fallback=bool(row["was_fallback"]),
+                created_at=_require_dt(row["created_at"]),
+            )
+            for row in rows
+        ]
+
 
 class AuditEventRepository:
     """Tenant-scoped append-only audit trail repository."""

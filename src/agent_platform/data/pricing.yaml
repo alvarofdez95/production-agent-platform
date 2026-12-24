@@ -1,0 +1,44 @@
+version: "2026-12"
+currency: "USD"
+eur_exchange_rate: 0.92
+models:
+  anthropic:claude-sonnet-4-6:
+    input_usd_per_1m: 3.00
+    output_usd_per_1m: 15.00
+    cache_read_usd_per_1m: 0.30
+    cache_write_usd_per_1m: 3.75
+  anthropic:claude-haiku-4-5:
+    input_usd_per_1m: 0.80
+    output_usd_per_1m: 4.00
+    cache_read_usd_per_1m: 0.08
+    cache_write_usd_per_1m: 1.00
+  openai:gpt-4.1:
+    input_usd_per_1m: 2.00
+    output_usd_per_1m: 8.00
+    cache_read_usd_per_1m: 0.50
+    cache_write_usd_per_1m: 2.00
+  openai:gpt-4.1-mini:
+    input_usd_per_1m: 0.40
+    output_usd_per_1m: 1.60
+    cache_read_usd_per_1m: 0.10
+    cache_write_usd_per_1m: 0.40
+  bedrock:eu.anthropic.claude-sonnet-4-6:
+    input_usd_per_1m: 3.30
+    output_usd_per_1m: 16.50
+    cache_read_usd_per_1m: 0.33
+    cache_write_usd_per_1m: 4.125
+  bedrock:amazon.nova-pro-v1:0:
+    input_usd_per_1m: 0.80
+    output_usd_per_1m: 3.20
+    cache_read_usd_per_1m: 0.20
+    cache_write_usd_per_1m: 0.80
+  mock:deterministic-v1:
+    input_usd_per_1m: 0.10
+    output_usd_per_1m: 0.20
+    cache_read_usd_per_1m: 0.02
+    cache_write_usd_per_1m: 0.10
+  mock:fallback-v1:
+    input_usd_per_1m: 0.05
+    output_usd_per_1m: 0.10
+    cache_read_usd_per_1m: 0.01
+    cache_write_usd_per_1m: 0.05
