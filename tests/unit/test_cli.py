@@ -118,6 +118,19 @@ def test_cli_init_db_print_ddl_and_create_key(
     assert main(["cost-report", "--tenant", "INVALID TENANT!"]) == 1
     assert "Error:" in capsys.readouterr().err
 
+    # Serve command wires uvicorn cleanly (mocked so test does not block)
+    called: dict[str, object] = {}
+
+    def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
+        called["app"] = app
+        called["kwargs"] = kwargs
+
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+    assert main(["serve", "--host", "127.0.0.1", "--port", "8123", "--seed-demo"]) == 0
+    assert called["kwargs"] == {"host": "127.0.0.1", "port": 8123, "log_level": "info"}
+
     # No args prints help and exits 0
     assert main([]) == 0
     assert "usage: agent-platform" in capsys.readouterr().out
