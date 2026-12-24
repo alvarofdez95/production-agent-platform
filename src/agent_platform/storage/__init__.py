@@ -21,6 +21,8 @@ from agent_platform.storage.migrations import (
 )
 from agent_platform.storage.repositories import (
     APIKeyRepository,
+    ApprovalRecord,
+    ApprovalRepository,
     AuditEventRecord,
     AuditEventRepository,
     CostLedgerEntry,
@@ -37,6 +39,8 @@ __all__ = [
     "SET_AUTH_LOOKUP_SQL",
     "SET_TENANT_CONTEXT_SQL",
     "APIKeyRepository",
+    "ApprovalRecord",
+    "ApprovalRepository",
     "AuditEventRecord",
     "AuditEventRepository",
     "CostLedgerEntry",

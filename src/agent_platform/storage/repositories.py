@@ -65,6 +65,32 @@ class RunRecord(BaseModel):
         return validate_tenant_id(value)
 
 
+class ApprovalRecord(BaseModel):
+    """Persisted Human-in-the-Loop approval request linked to a paused run."""
+
+    model_config = ConfigDict(frozen=True)
+
+    approval_id: str = Field(min_length=1, max_length=64)
+    run_id: str = Field(min_length=1, max_length=64)
+    tenant_id: str
+    tool_name: str = Field(min_length=1, max_length=80)
+    canonical_args_json: str
+    args_sha256: str = Field(min_length=64, max_length=64)
+    hmac_token: str = Field(min_length=64, max_length=128)
+    status: str = Field(default="pending", min_length=1, max_length=32)
+    requested_by: str = Field(min_length=1, max_length=128)
+    decided_by: str | None = None
+    decision_reason: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    expires_at: datetime
+    decided_at: datetime | None = None
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant(cls, value: str) -> str:
+        return validate_tenant_id(value)
+
+
 class CostLedgerEntry(BaseModel):
     """Immutable cost ledger row denominated in integer micro-USD."""
 
@@ -434,6 +460,173 @@ class RunRepository:
             )
         return [self._row_to_run(row) for row in rows]
 
+    def update_run(
+        self,
+        tenant_id: str,
+        run_id: str,
+        *,
+        status: str,
+        model_used: str | None = None,
+        response_json: str | None = None,
+        checkpoint_json: str | None = None,
+        total_cost_micro_usd: int | None = None,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        timestamp = (updated_at or utc_now()).isoformat()
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            cursor = session.execute(
+                """
+                UPDATE agent_runs
+                SET status = ?,
+                    model_used = COALESCE(?, model_used),
+                    response_json = COALESCE(?, response_json),
+                    checkpoint_json = ?,
+                    total_cost_micro_usd = COALESCE(?, total_cost_micro_usd),
+                    updated_at = ?
+                WHERE tenant_id = ? AND run_id = ?
+                """,
+                (
+                    status,
+                    model_used,
+                    response_json,
+                    checkpoint_json,
+                    total_cost_micro_usd,
+                    timestamp,
+                    session.tenant_id,
+                    run_id,
+                ),
+            )
+            return cursor.rowcount > 0
+
+
+class ApprovalRepository:
+    """Tenant-scoped persistence for signed Human-in-the-Loop approval requests."""
+
+    def __init__(self, backend: DatabaseBackend) -> None:
+        self._backend = backend
+
+    @staticmethod
+    def _row_to_record(row: dict[str, Any]) -> ApprovalRecord:
+        raw_args = row["canonical_args_json"]
+        canonical_args = (
+            raw_args if isinstance(raw_args, str) else json.dumps(raw_args, sort_keys=True)
+        )
+        return ApprovalRecord(
+            approval_id=str(row["approval_id"]),
+            run_id=str(row["run_id"]),
+            tenant_id=str(row["tenant_id"]),
+            tool_name=str(row["tool_name"]),
+            canonical_args_json=canonical_args,
+            args_sha256=str(row["args_sha256"]),
+            hmac_token=str(row["hmac_token"]),
+            status=str(row["status"]),
+            requested_by=str(row["requested_by"]),
+            decided_by=str(row["decided_by"]) if row["decided_by"] is not None else None,
+            decision_reason=(
+                str(row["decision_reason"]) if row["decision_reason"] is not None else None
+            ),
+            created_at=_require_dt(row["created_at"]),
+            expires_at=_require_dt(row["expires_at"]),
+            decided_at=_from_iso(row["decided_at"]),
+        )
+
+    def create_approval(self, tenant_id: str, record: ApprovalRecord) -> ApprovalRecord:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            if record.tenant_id != session.tenant_id:
+                raise ValueError("ApprovalRecord tenant_id does not match active tenant session")
+            session.execute(
+                """
+                INSERT INTO tool_approvals (
+                    approval_id, run_id, tenant_id, tool_name, canonical_args_json,
+                    args_sha256, hmac_token, status, requested_by, decided_by,
+                    decision_reason, created_at, expires_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.approval_id,
+                    record.run_id,
+                    session.tenant_id,
+                    record.tool_name,
+                    record.canonical_args_json,
+                    record.args_sha256,
+                    record.hmac_token,
+                    record.status,
+                    record.requested_by,
+                    record.decided_by,
+                    record.decision_reason,
+                    record.created_at.isoformat(),
+                    record.expires_at.isoformat(),
+                    _to_iso(record.decided_at),
+                ),
+            )
+        return record
+
+    def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalRecord | None:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            row = session.fetchone(
+                """
+                SELECT approval_id, run_id, tenant_id, tool_name, canonical_args_json,
+                       args_sha256, hmac_token, status, requested_by, decided_by,
+                       decision_reason, created_at, expires_at, decided_at
+                FROM tool_approvals
+                WHERE tenant_id = ? AND approval_id = ?
+                """,
+                (session.tenant_id, approval_id),
+            )
+        return self._row_to_record(row) if row is not None else None
+
+    def list_approvals(
+        self, tenant_id: str, *, status: str | None = "pending"
+    ) -> list[ApprovalRecord]:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            if status is None:
+                rows = session.fetchall(
+                    """
+                    SELECT approval_id, run_id, tenant_id, tool_name, canonical_args_json,
+                           args_sha256, hmac_token, status, requested_by, decided_by,
+                           decision_reason, created_at, expires_at, decided_at
+                    FROM tool_approvals
+                    WHERE tenant_id = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (session.tenant_id,),
+                )
+            else:
+                rows = session.fetchall(
+                    """
+                    SELECT approval_id, run_id, tenant_id, tool_name, canonical_args_json,
+                           args_sha256, hmac_token, status, requested_by, decided_by,
+                           decision_reason, created_at, expires_at, decided_at
+                    FROM tool_approvals
+                    WHERE tenant_id = ? AND status = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (session.tenant_id, status),
+                )
+        return [self._row_to_record(row) for row in rows]
+
+    def decide_approval(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        *,
+        status: str,
+        decided_by: str,
+        decision_reason: str,
+        decided_at: datetime | None = None,
+    ) -> bool:
+        timestamp = (decided_at or utc_now()).isoformat()
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            cursor = session.execute(
+                """
+                UPDATE tool_approvals
+                SET status = ?, decided_by = ?, decision_reason = ?, decided_at = ?
+                WHERE tenant_id = ? AND approval_id = ? AND status = 'pending'
+                """,
+                (status, decided_by, decision_reason, timestamp, session.tenant_id, approval_id),
+            )
+            return cursor.rowcount > 0
+
 
 class CostLedgerRepository:
     """Tenant-scoped append-only micro-USD cost ledger."""
@@ -610,6 +803,20 @@ class AuditEventRepository:
             )
             for row in rows
         ]
+
+    def get_latest_hash(self, tenant_id: str) -> str | None:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            row = session.fetchone(
+                """
+                SELECT event_hash
+                FROM audit_events
+                WHERE tenant_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (session.tenant_id,),
+            )
+        return str(row["event_hash"]) if row is not None else None
 
 
 class StorageAuthStore:

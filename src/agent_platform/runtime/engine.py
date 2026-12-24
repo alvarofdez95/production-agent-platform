@@ -1,0 +1,1267 @@
+"""Async LangGraph multi-agent runtime with parallel tools, HITL pause/resume, and SSE events."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any, Literal, cast
+
+from langgraph.graph import END, START, StateGraph
+
+from agent_platform.auth.dependencies import AuthorizationError
+from agent_platform.auth.models import Principal, Role, utc_now
+from agent_platform.config import PlatformSettings
+from agent_platform.cost.controller import CostController
+from agent_platform.cost.pricing import MICRO_USD_PER_USD
+from agent_platform.llm.gateway import GatewayContext, ModelGateway
+from agent_platform.llm.protocol import LLMMessage
+from agent_platform.observability.audit import AuditLogger
+from agent_platform.observability.metrics import PlatformMetrics
+from agent_platform.observability.telemetry import TelemetryManager
+from agent_platform.runtime.citations import (
+    CitationValidationResult,
+    repair_report,
+    validate_citations,
+)
+from agent_platform.runtime.specs import AgentCatalog, AgentSpec
+from agent_platform.runtime.state import (
+    AgentGraphState,
+    AgentRunResult,
+    PendingApprovalSummary,
+    PlannedToolCall,
+    RunCheckpoint,
+    RunStreamEvent,
+)
+from agent_platform.security.hitl import (
+    HITLApprovalToken,
+    arguments_sha256,
+    canonicalize_arguments,
+)
+from agent_platform.security.mcp_policy import MCPPolicyError, TaintGuard
+from agent_platform.security.prompt_boundary import (
+    EvidenceItem,
+    ensure_ai_act_art50_notice,
+    wrap_evidence_block,
+)
+from agent_platform.storage.database import DatabaseBackend
+from agent_platform.storage.repositories import (
+    ApprovalRecord,
+    ApprovalRepository,
+    RunRecord,
+    RunRepository,
+    TenantRepository,
+)
+from agent_platform.tools.protocol import ToolContext, ToolOutput
+from agent_platform.tools.registry import ToolRegistry
+
+_CUSTOMER_ID_RE = re.compile(r"\b(cust_[a-z0-9_]+)\b", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"\b(\d+(?:[.,]\d{1,2})?)\s*(?:eur|euros?|€)\b", re.IGNORECASE)
+_CREDIT_INTENT_RE = re.compile(
+    r"\b(?:credit\s*note|nota\s+de\s+cr[eé]dito|reembolso|refund|abono)\b",
+    re.IGNORECASE,
+)
+_ARCHIVE_INTENT_RE = re.compile(
+    r"\b(?:archive|archivar|dar\s+de\s+baja|deactivate\s+account)\b",
+    re.IGNORECASE,
+)
+_SQL_INTENT_RE = re.compile(
+    r"\b(?:sales|revenue|ventas|ingresos|facturaci[oó]n|customers|clientes|acv|q[1-4]|top)\b",
+    re.IGNORECASE,
+)
+_COMPLIANCE_INTENT_RE = re.compile(
+    r"\b(?:ai\s*act|gdpr|rgpd|aesia|owasp|compliance|cumplimiento|controles|auditor[ií]a)\b",
+    re.IGNORECASE,
+)
+
+
+class RuntimeEngineError(Exception):
+    """Typed runtime error mapped cleanly to HTTP error codes."""
+
+    def __init__(self, message: str, *, status_code: int, error_code: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+class AgentNotFoundError(RuntimeEngineError):
+    """Raised when an unknown agent_id is requested."""
+
+    def __init__(self, agent_id: str) -> None:
+        super().__init__(
+            f"Unknown agent '{agent_id}'",
+            status_code=404,
+            error_code="agent_not_found",
+        )
+
+
+class ModelNotAllowedError(RuntimeEngineError):
+    """Raised when a caller requests a model outside the tenant's allow-list."""
+
+    def __init__(self, model_spec: str, tenant_id: str) -> None:
+        super().__init__(
+            f"Model '{model_spec}' is not allowed for tenant '{tenant_id}'",
+            status_code=403,
+            error_code="model_not_allowed",
+        )
+
+
+class ApprovalNotFoundError(RuntimeEngineError):
+    """Raised when an approval_id does not exist in the caller's tenant."""
+
+    def __init__(self, approval_id: str) -> None:
+        super().__init__(
+            f"Approval '{approval_id}' not found",
+            status_code=404,
+            error_code="approval_not_found",
+        )
+
+
+class ApprovalConflictError(RuntimeEngineError):
+    """Raised when attempting to decide an already-decided or mismatched approval."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            status_code=409,
+            error_code="approval_conflict",
+        )
+
+
+class RunNotFoundError(RuntimeEngineError):
+    """Raised when a run_id does not exist in the caller's tenant."""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(
+            f"Run '{run_id}' not found",
+            status_code=404,
+            error_code="run_not_found",
+        )
+
+
+def _plan_calls_for_prompt(spec: AgentSpec, prompt: str, tenant_id: str) -> list[PlannedToolCall]:
+    """Deterministically plan read-only and HITL tool calls allowed by `spec`."""
+    allowed = set(spec.allowed_tools)
+    hitl = set(spec.hitl_tools)
+    calls: list[PlannedToolCall] = []
+
+    if "kb_search" in allowed:
+        calls.append(
+            PlannedToolCall(
+                tool_name="kb_search",
+                arguments={"query": prompt, "top_k": 4},
+                requires_approval="kb_search" in hitl,
+            )
+        )
+
+    customer_match = _CUSTOMER_ID_RE.search(prompt)
+    default_customer = f"cust_{tenant_id.split('-')[0]}_01"
+    customer_id = customer_match.group(1) if customer_match else default_customer
+
+    if "sql_query" in allowed and _SQL_INTENT_RE.search(prompt):
+        calls.append(
+            PlannedToolCall(
+                tool_name="sql_query",
+                arguments={
+                    "sql": (
+                        "SELECT c.customer_id, c.company_name, c.annual_contract_value_eur, "
+                        "SUM(s.amount_eur) AS total_sales_eur "
+                        "FROM customers c LEFT JOIN sales s ON c.customer_id = s.customer_id "
+                        "GROUP BY c.customer_id, c.company_name, c.annual_contract_value_eur "
+                        "ORDER BY total_sales_eur DESC LIMIT 10"
+                    )
+                },
+                requires_approval="sql_query" in hitl,
+            )
+        )
+
+    if "get_account_summary" in allowed and (
+        customer_match is not None
+        or _CREDIT_INTENT_RE.search(prompt) is not None
+        or _ARCHIVE_INTENT_RE.search(prompt) is not None
+    ):
+        calls.append(
+            PlannedToolCall(
+                tool_name="get_account_summary",
+                arguments={"customer_id": customer_id},
+                requires_approval="get_account_summary" in hitl,
+            )
+        )
+
+    if "list_compliance_controls" in allowed and (
+        spec.agent_id == "compliance_reviewer" or _COMPLIANCE_INTENT_RE.search(prompt) is not None
+    ):
+        calls.append(
+            PlannedToolCall(
+                tool_name="list_compliance_controls",
+                arguments={"framework": "all"},
+                requires_approval="list_compliance_controls" in hitl,
+            )
+        )
+
+    if "issue_credit_note" in allowed and _CREDIT_INTENT_RE.search(prompt):
+        amount_match = _AMOUNT_RE.search(prompt)
+        amount_eur = float(amount_match.group(1).replace(",", ".")) if amount_match else 250.0
+        calls.append(
+            PlannedToolCall(
+                tool_name="issue_credit_note",
+                arguments={
+                    "customer_id": customer_id,
+                    "amount_eur": amount_eur,
+                    "reason": prompt[:180],
+                },
+                requires_approval="issue_credit_note" in hitl,
+            )
+        )
+    elif "archive_customer_account" in allowed and _ARCHIVE_INTENT_RE.search(prompt):
+        calls.append(
+            PlannedToolCall(
+                tool_name="archive_customer_account",
+                arguments={
+                    "customer_id": customer_id,
+                    "reason": prompt[:180],
+                },
+                requires_approval="archive_customer_account" in hitl,
+            )
+        )
+
+    return calls[: spec.max_steps]
+
+
+def _build_grounded_mock_answer(
+    *,
+    spec: AgentSpec,
+    prompt: str,
+    evidence: list[EvidenceItem],
+    hitl_decision: Literal["approve", "reject"] | None,
+    hitl_reason: str | None,
+    lang: Literal["es", "en"],
+) -> str:
+    """Synthesize a crisp deterministic answer citing real [E#] evidence for offline mock mode."""
+    lines: list[str] = []
+    if hitl_decision == "approve":
+        lines.append(
+            "La acción sensible fue aprobada mediante verificación HMAC-SHA256 y ejecutada."
+            if lang == "es"
+            else "The sensitive action was approved via HMAC-SHA256 verification and executed."
+        )
+    elif hitl_decision == "reject":
+        reason_text = hitl_reason or "rechazada por el operador"
+        lines.append(
+            f"La acción sensible fue denegada y no se ejecutó (motivo: {reason_text})."
+            if lang == "es"
+            else f"The sensitive action was rejected and not executed (reason: {reason_text})."
+        )
+
+    if evidence:
+        header = (
+            f"Resumen de {spec.name} para '{prompt[:100]}':"
+            if lang == "es"
+            else f"{spec.name} findings for '{prompt[:100]}':"
+        )
+        lines.append(header)
+        for item in evidence[:4]:
+            excerpt = " ".join(item.content.split())[:180]
+            lines.append(f"- [{item.evidence_id}] ({item.source}): {excerpt}")
+    else:
+        lines.append(
+            f"No se encontró evidencia interna para '{prompt[:100]}' en el tenant actual."
+            if lang == "es"
+            else f"No internal evidence was found for '{prompt[:100]}' in the active tenant."
+        )
+    return "\n".join(lines)
+
+
+class AgentRuntimeEngine:
+    """Compiled LangGraph multi-agent runtime reusing one lifespan-scoped ToolRegistry."""
+
+    def __init__(
+        self,
+        *,
+        settings: PlatformSettings,
+        backend: DatabaseBackend,
+        catalog: AgentCatalog,
+        tools: ToolRegistry,
+        gateway: ModelGateway,
+        cost_controller: CostController,
+        audit_logger: AuditLogger,
+        telemetry: TelemetryManager,
+        metrics: PlatformMetrics,
+    ) -> None:
+        self._settings = settings
+        self._backend = backend
+        self._catalog = catalog
+        self._tools = tools
+        self._gateway = gateway
+        self._cost_controller = cost_controller
+        self._audit = audit_logger
+        self._telemetry = telemetry
+        self._metrics = metrics
+        self._runs = RunRepository(backend)
+        self._approvals = ApprovalRepository(backend)
+        self._tenants = TenantRepository(backend)
+        self._compiled_graphs: dict[str, Any] = {}
+        self._compiled_resume_graphs: dict[str, Any] = {}
+
+        for spec in catalog.list_specs():
+            self._compiled_graphs[spec.agent_id] = self._compile_main_graph(spec)
+            self._compiled_resume_graphs[spec.agent_id] = self._compile_resume_graph(spec)
+
+    @property
+    def catalog(self) -> AgentCatalog:
+        return self._catalog
+
+    @property
+    def tools(self) -> ToolRegistry:
+        return self._tools
+
+    @property
+    def audit_logger(self) -> AuditLogger:
+        return self._audit
+
+    @property
+    def telemetry(self) -> TelemetryManager:
+        return self._telemetry
+
+    @property
+    def metrics(self) -> PlatformMetrics:
+        return self._metrics
+
+    def _compile_main_graph(self, spec: AgentSpec) -> Any:
+        graph: StateGraph[AgentGraphState] = StateGraph(AgentGraphState)
+
+        async def _plan_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.plan",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                planned = _plan_calls_for_prompt(spec, state["prompt"], state["tenant_id"])
+                self._audit.record(
+                    tenant_id=state["tenant_id"],
+                    run_id=state["run_id"],
+                    event_type="plan.created",
+                    actor_id=state["subject_id"],
+                    payload={
+                        "agent_id": spec.agent_id,
+                        "tools": [call.tool_name for call in planned],
+                        "hitl_tools": [
+                            call.tool_name for call in planned if call.requires_approval
+                        ],
+                    },
+                )
+                return {"planned_calls": [call.model_dump() for call in planned]}
+
+        async def _parallel_tools_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.parallel_tools",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                planned_objs = [
+                    PlannedToolCall.model_validate(item) for item in state.get("planned_calls", [])
+                ]
+                immediate_calls = [call for call in planned_objs if not call.requires_approval]
+                principal = Principal(
+                    tenant_id=state["tenant_id"],
+                    subject_id=state["subject_id"],
+                    role=Role.OPERATOR,
+                    auth_method="api_key",
+                )
+                tool_ctx = ToolContext(principal=principal, run_id=state["run_id"])
+
+                async def _run_one(
+                    call: PlannedToolCall,
+                ) -> tuple[str, ToolOutput | None, str | None]:
+                    with self._telemetry.span(
+                        "tool.call",
+                        attributes={
+                            "tool.name": call.tool_name,
+                            "tenant.id": state["tenant_id"],
+                            "run.id": state["run_id"],
+                        },
+                    ):
+                        try:
+                            tool = self._tools.get(call.tool_name)
+                            async with asyncio.timeout(spec.tool_timeout_seconds):
+                                output = await tool.execute(call.arguments, tool_ctx)
+                            return call.tool_name, output, None
+                        except TimeoutError:
+                            return call.tool_name, None, "tool_timeout"
+                        except Exception as exc:
+                            return call.tool_name, None, str(exc)
+
+                gathered = await asyncio.gather(*(_run_one(call) for call in immediate_calls))
+
+                outputs: list[dict[str, Any]] = []
+                collected_evidence: list[EvidenceItem] = []
+                executed_names: list[str] = []
+
+                for tool_name, output, err in gathered:
+                    if output is not None:
+                        executed_names.append(tool_name)
+                        outputs.append(output.model_dump(mode="json"))
+                        collected_evidence.extend(output.evidence)
+                        self._audit.record(
+                            tenant_id=state["tenant_id"],
+                            run_id=state["run_id"],
+                            event_type="tool.called",
+                            actor_id=state["subject_id"],
+                            payload={
+                                "tool_name": tool_name,
+                                "succeeded": output.succeeded,
+                                "evidence_count": len(output.evidence),
+                            },
+                        )
+                    else:
+                        outputs.append(
+                            {"tool_name": tool_name, "succeeded": False, "error": err or "failed"}
+                        )
+                        self._audit.record(
+                            tenant_id=state["tenant_id"],
+                            run_id=state["run_id"],
+                            event_type="tool.failed",
+                            actor_id=state["subject_id"],
+                            payload={"tool_name": tool_name, "error": err or "failed"},
+                        )
+
+                guard = TaintGuard.from_evidence(collected_evidence)
+                if guard.tainted:
+                    self._metrics.record_security_block(
+                        control="taint_guard", reason="untrusted_evidence_detected"
+                    )
+                    self._audit.record(
+                        tenant_id=state["tenant_id"],
+                        run_id=state["run_id"],
+                        event_type="security.taint_detected",
+                        actor_id=state["subject_id"],
+                        payload={"taint_sources": list(guard.taint_sources)},
+                    )
+
+                return {
+                    "tool_outputs": outputs,
+                    "evidence": [item.model_dump(mode="json") for item in collected_evidence],
+                    "tainted": guard.tainted,
+                    "taint_sources": list(guard.taint_sources),
+                    "tool_calls_executed": executed_names,
+                }
+
+        async def _hitl_gate_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.hitl_gate",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                planned_objs = [
+                    PlannedToolCall.model_validate(item) for item in state.get("planned_calls", [])
+                ]
+                hitl_calls = [call for call in planned_objs if call.requires_approval]
+                if not hitl_calls:
+                    return {"pending_call": None, "pending_approval": None}
+
+                pending_call = hitl_calls[0]
+                approval_id = f"appr_{uuid.uuid4().hex[:16]}"
+                token = self._tools.hitl_signer.sign(
+                    approval_id=approval_id,
+                    run_id=state["run_id"],
+                    tenant_id=state["tenant_id"],
+                    tool_name=pending_call.tool_name,
+                    arguments=pending_call.arguments,
+                )
+                canonical_args = canonicalize_arguments(pending_call.arguments)
+                args_hash = arguments_sha256(pending_call.arguments)
+
+                approval_record = ApprovalRecord(
+                    approval_id=approval_id,
+                    run_id=state["run_id"],
+                    tenant_id=state["tenant_id"],
+                    tool_name=pending_call.tool_name,
+                    canonical_args_json=canonical_args,
+                    args_sha256=args_hash,
+                    hmac_token=token.signature,
+                    status="pending",
+                    requested_by=state["subject_id"],
+                    expires_at=token.expires_at,
+                )
+                self._approvals.create_approval(state["tenant_id"], approval_record)
+                pending_count = len(
+                    self._approvals.list_approvals(state["tenant_id"], status="pending")
+                )
+                self._metrics.set_hitl_pending(
+                    tenant_id=state["tenant_id"], pending_count=pending_count
+                )
+
+                evidence_objs = [
+                    EvidenceItem.model_validate(item) for item in state.get("evidence", [])
+                ]
+                checkpoint = RunCheckpoint(
+                    run_id=state["run_id"],
+                    tenant_id=state["tenant_id"],
+                    subject_id=state["subject_id"],
+                    agent_id=spec.agent_id,
+                    prompt=state["prompt"],
+                    lang=state.get("lang", "es"),
+                    primary_model=state["primary_model"],
+                    fallback_models=state.get("fallback_models", ()),
+                    max_cost_micro_usd=state.get("max_cost_micro_usd"),
+                    planned_calls=tuple(planned_objs),
+                    completed_tool_outputs=tuple(state.get("tool_outputs", [])),
+                    evidence=tuple(evidence_objs),
+                    tainted=bool(state.get("tainted", False)),
+                    taint_sources=tuple(state.get("taint_sources", [])),
+                    pending_call=pending_call,
+                    approval_id=approval_id,
+                    total_cost_micro_usd=int(state.get("total_cost_micro_usd", 0)),
+                )
+                self._runs.update_run(
+                    state["tenant_id"],
+                    state["run_id"],
+                    status="awaiting_approval",
+                    checkpoint_json=checkpoint.model_dump_json(),
+                )
+                self._audit.record(
+                    tenant_id=state["tenant_id"],
+                    run_id=state["run_id"],
+                    event_type="approval.requested",
+                    actor_id=state["subject_id"],
+                    payload={
+                        "approval_id": approval_id,
+                        "tool_name": pending_call.tool_name,
+                        "args_sha256": args_hash,
+                        "tainted": bool(state.get("tainted", False)),
+                    },
+                )
+                summary = PendingApprovalSummary(
+                    approval_id=approval_id,
+                    run_id=state["run_id"],
+                    tenant_id=state["tenant_id"],
+                    tool_name=pending_call.tool_name,
+                    arguments=pending_call.arguments,
+                    args_sha256=args_hash,
+                    status="pending",
+                    expires_at=token.expires_at,
+                )
+                pause_msg = (
+                    f"Ejecución en pausa (HITL): la herramienta '{pending_call.tool_name}' "
+                    f"requiere aprobación humana ({approval_id}) antes de ejecutarse."
+                    if state.get("lang", "es") == "es"
+                    else (
+                        f"Execution paused (HITL): tool '{pending_call.tool_name}' requires "
+                        f"human approval ({approval_id}) before execution."
+                    )
+                )
+                return {
+                    "status": "awaiting_approval",
+                    "pending_call": pending_call.model_dump(),
+                    "pending_approval": summary.model_dump(mode="json"),
+                    "final_answer": ensure_ai_act_art50_notice(
+                        pause_msg,
+                        enabled=self._settings.ai_act_art50_enabled,
+                        lang=state.get("lang", "es"),
+                    ),
+                }
+
+        def _route_after_hitl(state: AgentGraphState) -> str:
+            if state.get("status") == "awaiting_approval":
+                return "pause"
+            return "continue"
+
+        graph.add_node("plan", _plan_node)
+        graph.add_node("parallel_tools", _parallel_tools_node)
+        graph.add_node("hitl_gate", _hitl_gate_node)
+        graph.add_node("fuse_evidence", self._make_fuse_node(spec))
+        graph.add_node("synthesize", self._make_synthesize_node(spec))
+        graph.add_node("validate_or_repair", self._make_validate_or_repair_node(spec))
+
+        graph.add_edge(START, "plan")
+        graph.add_edge("plan", "parallel_tools")
+        graph.add_edge("parallel_tools", "hitl_gate")
+        graph.add_conditional_edges(
+            "hitl_gate",
+            _route_after_hitl,
+            {"pause": END, "continue": "fuse_evidence"},
+        )
+        graph.add_edge("fuse_evidence", "synthesize")
+        graph.add_edge("synthesize", "validate_or_repair")
+        graph.add_edge("validate_or_repair", END)
+        return graph.compile()
+
+    def _compile_resume_graph(self, spec: AgentSpec) -> Any:
+        graph: StateGraph[AgentGraphState] = StateGraph(AgentGraphState)
+        graph.add_node("fuse_evidence", self._make_fuse_node(spec))
+        graph.add_node("synthesize", self._make_synthesize_node(spec))
+        graph.add_node("validate_or_repair", self._make_validate_or_repair_node(spec))
+
+        graph.add_edge(START, "fuse_evidence")
+        graph.add_edge("fuse_evidence", "synthesize")
+        graph.add_edge("synthesize", "validate_or_repair")
+        graph.add_edge("validate_or_repair", END)
+        return graph.compile()
+
+    def _make_fuse_node(self, spec: AgentSpec) -> Any:
+        async def _fuse_evidence_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.fuse_evidence",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                raw_items = [
+                    EvidenceItem.model_validate(item) for item in state.get("evidence", [])
+                ]
+                normalized: list[dict[str, Any]] = []
+                for idx, item in enumerate(raw_items, start=1):
+                    renumbered = item.model_copy(update={"evidence_id": f"E{idx}"})
+                    normalized.append(renumbered.model_dump(mode="json"))
+                return {"evidence": normalized}
+
+        return _fuse_evidence_node
+
+    def _make_synthesize_node(self, spec: AgentSpec) -> Any:
+        async def _synthesize_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.synthesize",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                evidence_objs = [
+                    EvidenceItem.model_validate(item) for item in state.get("evidence", [])
+                ]
+                lang: Literal["es", "en"] = state.get("lang", "es")
+                evidence_block = wrap_evidence_block(evidence_objs)
+                hitl_note = ""
+                if state.get("hitl_decision") == "approve":
+                    hitl_note = "\nHITL outcome: operator APPROVED and executed the action."
+                elif state.get("hitl_decision") == "reject":
+                    reason = state.get("hitl_reason") or "rejected"
+                    hitl_note = f"\nHITL outcome: operator REJECTED the action ({reason})."
+
+                user_content = (
+                    f"User request: {state['prompt']}{hitl_note}\n\n"
+                    f"{evidence_block}\n\n"
+                    "Cite every factual statement with exact [E#] identifiers."
+                )
+
+                gw_ctx = GatewayContext(
+                    tenant_id=state["tenant_id"],
+                    run_id=state["run_id"],
+                    agent_id=spec.agent_id,
+                    run_spent_micro_usd=int(state.get("total_cost_micro_usd", 0)),
+                    max_run_cost_micro_usd=state.get("max_cost_micro_usd"),
+                )
+                with self._telemetry.span(
+                    "llm.call",
+                    attributes={
+                        "llm.model": state["primary_model"],
+                        "agent.id": spec.agent_id,
+                        "run.id": state["run_id"],
+                    },
+                ):
+                    gw_result = await self._gateway.generate_text(
+                        primary_model=state["primary_model"],
+                        fallback_models=state.get("fallback_models", ()),
+                        system_prompt=spec.system_prompt,
+                        messages=(LLMMessage(role="user", content=user_content),),
+                        context=gw_ctx,
+                    )
+
+                usage = gw_result.response.usage
+                self._metrics.record_llm_usage(
+                    provider=gw_result.response.provider,
+                    model=gw_result.model_spec,
+                    agent_id=spec.agent_id,
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                    cached_tokens=usage.cache_read_tokens + usage.cache_write_tokens,
+                    cost_micro_usd=gw_result.cost_micro_usd,
+                    was_fallback=gw_result.was_fallback,
+                    primary_model=state["primary_model"],
+                )
+
+                raw_answer = gw_result.response.content
+                # If MockProvider returned its unscripted default echo, produce a grounded answer.
+                if gw_result.response.provider == "mock" and raw_answer.startswith("[mock] ("):
+                    raw_answer = _build_grounded_mock_answer(
+                        spec=spec,
+                        prompt=state["prompt"],
+                        evidence=evidence_objs,
+                        hitl_decision=state.get("hitl_decision"),
+                        hitl_reason=state.get("hitl_reason"),
+                        lang=lang,
+                    )
+
+                draft_with_art50 = ensure_ai_act_art50_notice(
+                    raw_answer,
+                    enabled=self._settings.ai_act_art50_enabled,
+                    lang=lang,
+                )
+                return {
+                    "draft_answer": draft_with_art50,
+                    "model_used": gw_result.model_spec,
+                    "was_fallback": gw_result.was_fallback,
+                    "total_cost_micro_usd": (
+                        int(state.get("total_cost_micro_usd", 0)) + gw_result.cost_micro_usd
+                    ),
+                }
+
+        return _synthesize_node
+
+    def _make_validate_or_repair_node(self, spec: AgentSpec) -> Any:
+        async def _validate_or_repair_node(state: AgentGraphState) -> AgentGraphState:
+            with self._telemetry.span(
+                "agent.node.validate_or_repair",
+                attributes={"agent.id": spec.agent_id, "run.id": state["run_id"]},
+            ):
+                evidence_objs = [
+                    EvidenceItem.model_validate(item) for item in state.get("evidence", [])
+                ]
+                valid_ids = {item.evidence_id for item in evidence_objs}
+                lang: Literal["es", "en"] = state.get("lang", "es")
+                draft = state.get("draft_answer", "")
+
+                validation = validate_citations(
+                    draft,
+                    valid_evidence_ids=valid_ids,
+                    require_citations=spec.require_citations,
+                    require_art50=self._settings.ai_act_art50_enabled,
+                )
+                total_cost = int(state.get("total_cost_micro_usd", 0))
+                repaired = False
+                final_answer = draft
+
+                if not validation.valid:
+                    gw_ctx = GatewayContext(
+                        tenant_id=state["tenant_id"],
+                        run_id=state["run_id"],
+                        agent_id=spec.agent_id,
+                        run_spent_micro_usd=total_cost,
+                        max_run_cost_micro_usd=state.get("max_cost_micro_usd"),
+                    )
+                    with self._telemetry.span(
+                        "llm.call",
+                        attributes={
+                            "llm.model": state["primary_model"],
+                            "llm.purpose": "citation_repair",
+                            "run.id": state["run_id"],
+                        },
+                    ):
+                        outcome = await repair_report(
+                            draft_text=draft,
+                            validation=validation,
+                            evidence=evidence_objs,
+                            gateway=self._gateway,
+                            primary_model=state["primary_model"],
+                            fallback_models=state.get("fallback_models", ()),
+                            context=gw_ctx,
+                            require_citations=spec.require_citations,
+                            require_art50=self._settings.ai_act_art50_enabled,
+                            lang=lang,
+                        )
+                    repaired = True
+                    final_answer = outcome.repaired_text
+                    validation = outcome.validation
+                    total_cost += outcome.repair_cost_micro_usd
+                    if outcome.repair_provider and outcome.repair_model:
+                        self._metrics.record_llm_usage(
+                            provider=outcome.repair_provider,
+                            model=outcome.repair_model,
+                            agent_id=spec.agent_id,
+                            input_tokens=outcome.repair_input_tokens,
+                            output_tokens=outcome.repair_output_tokens,
+                            cached_tokens=outcome.repair_cached_tokens,
+                            cost_micro_usd=outcome.repair_cost_micro_usd,
+                        )
+                    self._audit.record(
+                        tenant_id=state["tenant_id"],
+                        run_id=state["run_id"],
+                        event_type="citations.repaired",
+                        actor_id=state["subject_id"],
+                        payload={
+                            "used_deterministic_fallback": outcome.used_deterministic_fallback,
+                            "repair_cost_micro_usd": outcome.repair_cost_micro_usd,
+                            "valid_after_repair": validation.valid,
+                        },
+                    )
+
+                self._audit.record(
+                    tenant_id=state["tenant_id"],
+                    run_id=state["run_id"],
+                    event_type="citations.validated",
+                    actor_id=state["subject_id"],
+                    payload={
+                        "valid": validation.valid,
+                        "referenced_ids": list(validation.referenced_ids),
+                        "repaired": repaired,
+                    },
+                )
+                return {
+                    "final_answer": ensure_ai_act_art50_notice(
+                        final_answer,
+                        enabled=self._settings.ai_act_art50_enabled,
+                        lang=lang,
+                    ),
+                    "citation_validation": validation.model_dump(mode="json"),
+                    "repaired": repaired,
+                    "status": "completed",
+                    "total_cost_micro_usd": total_cost,
+                }
+
+        return _validate_or_repair_node
+
+    def _resolve_model(
+        self,
+        *,
+        tenant_id: str,
+        spec: AgentSpec,
+        model_override: str | None,
+    ) -> tuple[str, tuple[str, ...]]:
+        if model_override is None:
+            return spec.primary_model, spec.fallback_models
+        quota = self._tenants.get_quota(tenant_id)
+        if (
+            quota is not None
+            and quota.allowed_models
+            and model_override not in quota.allowed_models
+        ):
+            raise ModelNotAllowedError(model_override, tenant_id)
+        fallbacks = tuple(m for m in spec.fallback_models if m != model_override)
+        return model_override, fallbacks
+
+    def _state_to_result(self, state: AgentGraphState) -> AgentRunResult:
+        evidence = tuple(EvidenceItem.model_validate(item) for item in state.get("evidence", []))
+        raw_citations = state.get("citation_validation")
+        citations = (
+            CitationValidationResult.model_validate(raw_citations)
+            if isinstance(raw_citations, dict)
+            else None
+        )
+        raw_approval = state.get("pending_approval")
+        pending_approval = (
+            PendingApprovalSummary.model_validate(raw_approval)
+            if isinstance(raw_approval, dict)
+            else None
+        )
+        status: Literal["completed", "awaiting_approval"] = (
+            "awaiting_approval" if state.get("status") == "awaiting_approval" else "completed"
+        )
+        return AgentRunResult(
+            run_id=state["run_id"],
+            tenant_id=state["tenant_id"],
+            agent_id=state["agent_id"],
+            status=status,
+            answer=state.get("final_answer", ""),
+            model_used=state.get("model_used", state["primary_model"]),
+            was_fallback=bool(state.get("was_fallback", False)),
+            evidence=evidence,
+            citations=citations,
+            repaired=bool(state.get("repaired", False)),
+            tainted=bool(state.get("tainted", False)),
+            pending_approval=pending_approval,
+            hitl_decision=state.get("hitl_decision"),
+            total_cost_micro_usd=int(state.get("total_cost_micro_usd", 0)),
+            tool_calls_executed=tuple(state.get("tool_calls_executed", [])),
+        )
+
+    async def run_agent(
+        self,
+        principal: Principal,
+        *,
+        agent_id: str,
+        prompt: str,
+        model_override: str | None = None,
+        max_cost_usd: float | None = None,
+        idempotency_key: str | None = None,
+        lang: Literal["es", "en"] = "es",
+    ) -> AgentRunResult:
+        """Execute a governed agent run with idempotency, telemetry, HITL pause, and audit chain."""
+        if not self._catalog.has_agent(agent_id):
+            raise AgentNotFoundError(agent_id)
+        spec = self._catalog.get(agent_id)
+
+        if idempotency_key:
+            existing = self._runs.get_by_idempotency_key(principal.tenant_id, idempotency_key)
+            if existing is not None and existing.response_json:
+                return AgentRunResult.model_validate_json(existing.response_json)
+
+        primary_model, fallback_models = self._resolve_model(
+            tenant_id=principal.tenant_id,
+            spec=spec,
+            model_override=model_override,
+        )
+        max_cost_micro_usd = (
+            min(round(max_cost_usd * MICRO_USD_PER_USD), spec.max_cost_micro_usd)
+            if max_cost_usd is not None
+            else spec.max_cost_micro_usd
+        )
+
+        run_id = f"run_{uuid.uuid4().hex[:16]}"
+        started = time.perf_counter()
+        self._runs.create_run(
+            principal.tenant_id,
+            RunRecord(
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                agent_id=spec.agent_id,
+                subject_id=principal.subject_id,
+                status="running",
+                model_used=primary_model,
+                prompt=prompt,
+                idempotency_key=idempotency_key,
+            ),
+        )
+        self._audit.record(
+            tenant_id=principal.tenant_id,
+            run_id=run_id,
+            event_type="run.started",
+            actor_id=principal.subject_id,
+            payload={"agent_id": spec.agent_id, "primary_model": primary_model},
+        )
+
+        initial_state: AgentGraphState = {
+            "run_id": run_id,
+            "tenant_id": principal.tenant_id,
+            "subject_id": principal.subject_id,
+            "agent_id": spec.agent_id,
+            "prompt": prompt,
+            "lang": lang,
+            "primary_model": primary_model,
+            "fallback_models": fallback_models,
+            "max_cost_micro_usd": max_cost_micro_usd,
+            "status": "running",
+            "model_used": primary_model,
+            "was_fallback": False,
+            "total_cost_micro_usd": 0,
+            "tool_calls_executed": [],
+        }
+
+        compiled = self._compiled_graphs[spec.agent_id]
+        with self._telemetry.span(
+            "agent.run",
+            attributes={
+                "tenant.id": principal.tenant_id,
+                "agent.id": spec.agent_id,
+                "run.id": run_id,
+            },
+        ):
+            final_state = cast(AgentGraphState, await compiled.ainvoke(initial_state))
+
+        result = self._state_to_result(final_state)
+        stored_run = self._runs.get_run(principal.tenant_id, run_id)
+        checkpoint_json = (
+            stored_run.checkpoint_json
+            if result.status == "awaiting_approval" and stored_run is not None
+            else None
+        )
+        self._runs.update_run(
+            principal.tenant_id,
+            run_id,
+            status=result.status,
+            model_used=result.model_used,
+            response_json=result.model_dump_json(),
+            checkpoint_json=checkpoint_json,
+            total_cost_micro_usd=result.total_cost_micro_usd,
+        )
+        duration = time.perf_counter() - started
+        self._metrics.record_run(
+            agent_id=spec.agent_id,
+            status=result.status,
+            duration_seconds=duration,
+        )
+        self._audit.record(
+            tenant_id=principal.tenant_id,
+            run_id=run_id,
+            event_type="run.completed",
+            actor_id=principal.subject_id,
+            payload={
+                "status": result.status,
+                "model_used": result.model_used,
+                "was_fallback": result.was_fallback,
+                "total_cost_micro_usd": result.total_cost_micro_usd,
+            },
+        )
+        return result
+
+    async def resume_after_approval(
+        self,
+        *,
+        run_id: str,
+        approval_id: str,
+        decision: Literal["approve", "reject"],
+        approver_principal: Principal,
+        reason: str = "",
+    ) -> AgentRunResult:
+        """Verify operator role, tenant ownership, and HMAC seal, then resume paused LangGraph."""
+        if not approver_principal.has_role(Role.OPERATOR):
+            raise AuthorizationError(
+                "Role 'operator' or higher is required to decide HITL approvals",
+                error_code="insufficient_role",
+            )
+
+        approval = self._approvals.get_approval(approver_principal.tenant_id, approval_id)
+        if approval is None:
+            raise ApprovalNotFoundError(approval_id)
+        if approval.run_id != run_id:
+            raise ApprovalConflictError(
+                f"Approval '{approval_id}' does not belong to run '{run_id}'"
+            )
+        if approval.status != "pending":
+            raise ApprovalConflictError(
+                f"Approval '{approval_id}' was already decided ({approval.status})"
+            )
+
+        run_record = self._runs.get_run(approver_principal.tenant_id, run_id)
+        if run_record is None or not run_record.checkpoint_json:
+            raise RunNotFoundError(run_id)
+        checkpoint = RunCheckpoint.model_validate_json(run_record.checkpoint_json)
+        spec = self._catalog.get(checkpoint.agent_id)
+
+        started = time.perf_counter()
+        evidence_list = [item.model_dump(mode="json") for item in checkpoint.evidence]
+        tool_outputs = list(checkpoint.completed_tool_outputs)
+        executed_tools = [
+            str(out.get("tool_name", ""))
+            for out in tool_outputs
+            if isinstance(out, dict) and out.get("succeeded")
+        ]
+
+        with self._telemetry.span(
+            "agent.run",
+            attributes={
+                "tenant.id": approver_principal.tenant_id,
+                "agent.id": spec.agent_id,
+                "run.id": run_id,
+                "hitl.decision": decision,
+            },
+        ):
+            if decision == "approve":
+                arguments = json.loads(approval.canonical_args_json)
+                token = HITLApprovalToken(
+                    approval_id=approval.approval_id,
+                    run_id=approval.run_id,
+                    tenant_id=approval.tenant_id,
+                    tool_name=approval.tool_name,
+                    args_sha256=approval.args_sha256,
+                    expires_at=approval.expires_at,
+                    signature=approval.hmac_token,
+                )
+                tool_ctx = ToolContext(
+                    principal=approver_principal,
+                    run_id=run_id,
+                    tainted=checkpoint.tainted,
+                    taint_sources=checkpoint.taint_sources,
+                    hitl_token=token,
+                )
+                try:
+                    with self._telemetry.span(
+                        "tool.call",
+                        attributes={
+                            "tool.name": approval.tool_name,
+                            "hitl.approved": True,
+                            "run.id": run_id,
+                        },
+                    ):
+                        output = await self._tools.mcp_bus.call_tool(
+                            approval.tool_name,
+                            arguments,
+                            tool_ctx,
+                        )
+                except MCPPolicyError as exc:
+                    self._metrics.record_security_block(control="mcp_policy", reason=exc.error_code)
+                    self._audit.record(
+                        tenant_id=approver_principal.tenant_id,
+                        run_id=run_id,
+                        event_type="security.hitl_execution_blocked",
+                        actor_id=approver_principal.subject_id,
+                        payload={"approval_id": approval_id, "error_code": exc.error_code},
+                    )
+                    raise
+
+                self._approvals.decide_approval(
+                    approver_principal.tenant_id,
+                    approval_id,
+                    status="approved",
+                    decided_by=approver_principal.subject_id,
+                    decision_reason=reason or "approved",
+                    decided_at=utc_now(),
+                )
+                executed_tools.append(approval.tool_name)
+                tool_outputs.append(output.model_dump(mode="json"))
+                evidence_list.extend(item.model_dump(mode="json") for item in output.evidence)
+                self._audit.record(
+                    tenant_id=approver_principal.tenant_id,
+                    run_id=run_id,
+                    event_type="approval.approved",
+                    actor_id=approver_principal.subject_id,
+                    payload={
+                        "approval_id": approval_id,
+                        "tool_name": approval.tool_name,
+                        "reason": reason or "approved",
+                    },
+                )
+            else:
+                self._approvals.decide_approval(
+                    approver_principal.tenant_id,
+                    approval_id,
+                    status="rejected",
+                    decided_by=approver_principal.subject_id,
+                    decision_reason=reason or "rejected",
+                    decided_at=utc_now(),
+                )
+                self._audit.record(
+                    tenant_id=approver_principal.tenant_id,
+                    run_id=run_id,
+                    event_type="approval.rejected",
+                    actor_id=approver_principal.subject_id,
+                    payload={
+                        "approval_id": approval_id,
+                        "tool_name": approval.tool_name,
+                        "reason": reason or "rejected",
+                    },
+                )
+
+            pending_count = len(
+                self._approvals.list_approvals(approver_principal.tenant_id, status="pending")
+            )
+            self._metrics.set_hitl_pending(
+                tenant_id=approver_principal.tenant_id, pending_count=pending_count
+            )
+
+            resume_state: AgentGraphState = {
+                "run_id": checkpoint.run_id,
+                "tenant_id": checkpoint.tenant_id,
+                "subject_id": checkpoint.subject_id,
+                "agent_id": checkpoint.agent_id,
+                "prompt": checkpoint.prompt,
+                "lang": checkpoint.lang,
+                "primary_model": checkpoint.primary_model,
+                "fallback_models": checkpoint.fallback_models,
+                "max_cost_micro_usd": checkpoint.max_cost_micro_usd,
+                "tool_outputs": tool_outputs,
+                "evidence": evidence_list,
+                "tainted": checkpoint.tainted,
+                "taint_sources": list(checkpoint.taint_sources),
+                "hitl_decision": decision,
+                "hitl_reason": reason or decision,
+                "status": "running",
+                "model_used": checkpoint.primary_model,
+                "was_fallback": False,
+                "total_cost_micro_usd": checkpoint.total_cost_micro_usd,
+                "tool_calls_executed": executed_tools,
+            }
+            resume_graph = self._compiled_resume_graphs[spec.agent_id]
+            final_state = cast(AgentGraphState, await resume_graph.ainvoke(resume_state))
+
+        result = self._state_to_result(final_state)
+        self._runs.update_run(
+            approver_principal.tenant_id,
+            run_id,
+            status=result.status,
+            model_used=result.model_used,
+            response_json=result.model_dump_json(),
+            checkpoint_json=None,
+            total_cost_micro_usd=result.total_cost_micro_usd,
+        )
+        self._metrics.record_run(
+            agent_id=spec.agent_id,
+            status=result.status,
+            duration_seconds=time.perf_counter() - started,
+        )
+        self._audit.record(
+            tenant_id=approver_principal.tenant_id,
+            run_id=run_id,
+            event_type="run.resumed_completed",
+            actor_id=approver_principal.subject_id,
+            payload={
+                "approval_id": approval_id,
+                "decision": decision,
+                "total_cost_micro_usd": result.total_cost_micro_usd,
+            },
+        )
+        return result
+
+    async def stream_run(
+        self,
+        principal: Principal,
+        *,
+        agent_id: str,
+        prompt: str,
+        model_override: str | None = None,
+        max_cost_usd: float | None = None,
+        lang: Literal["es", "en"] = "es",
+        token_chunk_size: int = 48,
+    ) -> AsyncIterator[RunStreamEvent]:
+        """Run an agent and yield typed SSE-ready RunStreamEvents in deterministic order."""
+        if not self._catalog.has_agent(agent_id):
+            raise AgentNotFoundError(agent_id)
+        spec = self._catalog.get(agent_id)
+
+        result = await self.run_agent(
+            principal,
+            agent_id=agent_id,
+            prompt=prompt,
+            model_override=model_override,
+            max_cost_usd=max_cost_usd,
+            lang=lang,
+        )
+        planned = _plan_calls_for_prompt(spec, prompt, principal.tenant_id)
+
+        yield RunStreamEvent(
+            event="run.started",
+            run_id=result.run_id,
+            tenant_id=principal.tenant_id,
+            data={"agent_id": agent_id, "model": result.model_used},
+        )
+        yield RunStreamEvent(
+            event="plan.created",
+            run_id=result.run_id,
+            tenant_id=principal.tenant_id,
+            data={"planned_tools": [call.tool_name for call in planned]},
+        )
+        for tool_name in result.tool_calls_executed:
+            yield RunStreamEvent(
+                event="tool.called",
+                run_id=result.run_id,
+                tenant_id=principal.tenant_id,
+                data={"tool_name": tool_name},
+            )
+
+        if result.status == "awaiting_approval" and result.pending_approval is not None:
+            yield RunStreamEvent(
+                event="approval.requested",
+                run_id=result.run_id,
+                tenant_id=principal.tenant_id,
+                data=result.pending_approval.model_dump(mode="json"),
+            )
+            yield RunStreamEvent(
+                event="run.completed",
+                run_id=result.run_id,
+                tenant_id=principal.tenant_id,
+                data=result.model_dump(mode="json"),
+            )
+            return
+
+        step = max(8, token_chunk_size)
+        for idx in range(0, len(result.answer), step):
+            yield RunStreamEvent(
+                event="token.delta",
+                run_id=result.run_id,
+                tenant_id=principal.tenant_id,
+                data={"delta": result.answer[idx : idx + step]},
+            )
+
+        if result.citations is not None:
+            yield RunStreamEvent(
+                event="citations.validated",
+                run_id=result.run_id,
+                tenant_id=principal.tenant_id,
+                data={
+                    "valid": result.citations.valid,
+                    "referenced_ids": list(result.citations.referenced_ids),
+                    "repaired": result.repaired,
+                },
+            )
+
+        yield RunStreamEvent(
+            event="run.completed",
+            run_id=result.run_id,
+            tenant_id=principal.tenant_id,
+            data=result.model_dump(mode="json"),
+        )

@@ -1,0 +1,17 @@
+agent_id: compliance_reviewer
+version: "1.0.0"
+name: Compliance Reviewer
+description: European regulatory readiness assistant assessing internal documentation against EU AI Act, GDPR, and AESIA controls with auditable [E#] citations.
+system_prompt: >-
+  You are an EU AI governance reviewer. Compare tenant documentation against enforced AI Act, GDPR, and AESIA technical controls. Ground every finding in exact [E#] evidence identifiers without giving binding legal advice.
+allowed_tools:
+  - kb_search
+  - list_compliance_controls
+hitl_tools: []
+primary_model: "mock:deterministic-v1"
+fallback_models:
+  - "mock:fallback-v1"
+max_steps: 4
+max_cost_usd: 0.20
+require_citations: true
+tool_timeout_seconds: 10.0

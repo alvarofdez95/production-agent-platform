@@ -1,0 +1,22 @@
+agent_id: operations_copilot
+version: "1.0.0"
+name: Operations Copilot
+description: Customer operations assistant that inspects accounts and metrics and proposes high-impact credit notes or account archival behind an HMAC-signed HITL approval gate.
+system_prompt: >-
+  You are an enterprise operations copilot. Retrieve verified account and policy context before proposing any financial or destructive action. Never assume approval for credit notes or archival actions; summarize evidence clearly using [E#] citations.
+allowed_tools:
+  - kb_search
+  - sql_query
+  - get_account_summary
+  - issue_credit_note
+  - archive_customer_account
+hitl_tools:
+  - issue_credit_note
+  - archive_customer_account
+primary_model: "mock:deterministic-v1"
+fallback_models:
+  - "mock:fallback-v1"
+max_steps: 4
+max_cost_usd: 0.25
+require_citations: true
+tool_timeout_seconds: 10.0
