@@ -5,7 +5,8 @@ Multi-tenant AI agent control plane and production runtime built with Python 3.1
 ## Current Milestone
 
 * **Step 1 (Merged):** Package foundation, dual `local`/`aws` typed settings (`SecretStr`), multi-tenant authentication (HMAC-SHA256 API keys `pap_live_` / `pap_test_`, HS256 JWTs, hierarchical RBAC, sliding-window rate limiter), SQLite local backend + idempotent PostgreSQL 16 `pgvector` and Row-Level Security (RLS) DDL, tenant-scoped repositories, initial CLI, and CI pipeline.
-* **Step 2 (Active):** Versioned micro-USD pricing catalog (`data/pricing.yaml`), `CostController` with per-tenant daily/monthly quotas and per-run caps, multi-model LLM providers (`AnthropicProvider`, `OpenAICompatibleProvider`, `BedrockConverseProvider` for EU `eu-west-1`, deterministic `MockProvider`), and `ModelGateway` with circuit breaker, retries, automatic failover, and streaming.
+* **Step 2 (Merged):** Versioned micro-USD pricing catalog (`data/pricing.yaml`), `CostController` with per-tenant daily/monthly quotas and per-run caps, multi-model LLM providers (`AnthropicProvider`, `OpenAICompatibleProvider`, `BedrockConverseProvider` for EU `eu-west-1`, deterministic `MockProvider`), and `ModelGateway` with circuit breaker, retries, automatic failover, and streaming.
+* **Step 3 (Active):** Production security controls (`PIIRedactor` modulo-23 DNI/NIE + mod-97 IBAN + tenant pseudonymization, NFKC prompt boundaries + AI Act Art. 50 notice, `SQLGuard` AST via `sqlglot`, `MCPToolPolicy` with SHA-256 `schema_pin` and `TaintGuard`, single-use HMAC-SHA256 `HITLTokenSigner`), Hybrid RAG with Reciprocal Rank Fusion (RRF) + physical GDPR Art. 17 erasure (`ErasureReceipt`), and lifespan-scoped `ToolRegistry` over MCP v2.
 
 ## Local Quickstart
 
