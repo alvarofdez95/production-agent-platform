@@ -14,9 +14,14 @@ from agent_platform import __version__
 from agent_platform.auth.keys import generate_api_key
 from agent_platform.auth.models import Role, TenantQuota, TenantRecord
 from agent_platform.config import PlatformSettings, clear_settings_cache, get_settings
+from agent_platform.cost import CostController, load_default_pricing_catalog
 from agent_platform.storage.database import create_database_backend
 from agent_platform.storage.migrations import render_postgres_ddl_sql
-from agent_platform.storage.repositories import APIKeyRepository, TenantRepository
+from agent_platform.storage.repositories import (
+    APIKeyRepository,
+    CostLedgerRepository,
+    TenantRepository,
+)
 
 _DEMO_TENANTS: tuple[tuple[str, str, str], ...] = (
     ("acme", "Acme Industrial S.A.", "enterprise"),
@@ -84,6 +89,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Key prefix mode (pap_live_ or pap_test_).",
     )
     key_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output.",
+    )
+
+    cost_parser = subparsers.add_parser(
+        "cost-report",
+        help="Show daily or monthly token and cost usage for a tenant.",
+    )
+    cost_parser.add_argument(
+        "--tenant",
+        required=True,
+        help="Tenant identifier.",
+    )
+    cost_parser.add_argument(
+        "--period",
+        choices=["day", "month"],
+        default="day",
+        help="Aggregation period (day or month).",
+    )
+    cost_parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -199,6 +226,47 @@ def _cmd_create_key(
         backend.close()
 
 
+def _cmd_cost_report(
+    *,
+    tenant_id: str,
+    period: Literal["day", "month"],
+    as_json: bool,
+) -> int:
+    clear_settings_cache()
+    settings = get_settings()
+    backend = create_database_backend(settings)
+    try:
+        backend.initialize()
+        controller = CostController(
+            tenants=TenantRepository(backend),
+            ledger=CostLedgerRepository(backend),
+            pricing=load_default_pricing_catalog(),
+            default_daily_budget_micro_usd=settings.default_daily_budget_micro_usd,
+            default_monthly_budget_micro_usd=settings.default_monthly_budget_micro_usd,
+            default_max_run_cost_micro_usd=settings.default_max_run_cost_micro_usd,
+        )
+        summary = controller.get_usage_summary(tenant_id, period=period)
+        if as_json:
+            print(summary.model_dump_json(indent=2))
+        else:
+            print(f"Tenant:   {summary.tenant_id} ({summary.period})")
+            print(f"Calls:    {summary.total_calls} (fallbacks: {summary.fallback_calls})")
+            print(
+                f"Tokens:   in={summary.input_tokens} out={summary.output_tokens} "
+                f"cached={summary.cached_tokens}"
+            )
+            print(
+                f"Cost:     ${summary.total_cost_usd} USD / {summary.total_cost_eur} EUR "
+                f"({summary.budget_consumed_pct}% of quota)"
+            )
+        return 0
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        backend.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning process exit status."""
     parser = _build_parser()
@@ -224,6 +292,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             role_name=str(args.role),
             name=str(args.name),
             mode=mode,
+            as_json=bool(args.as_json),
+        )
+
+    if args.command == "cost-report":
+        period: Literal["day", "month"] = "day" if args.period == "day" else "month"
+        return _cmd_cost_report(
+            tenant_id=str(args.tenant),
+            period=period,
             as_json=bool(args.as_json),
         )
 

@@ -42,3 +42,4 @@ jobs:
           uv run agent-platform --check-config | uv run python -m json.tool > /dev/null
           SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform init-db --seed-demo-tenants
           SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform create-key --tenant acme --role operator --mode test --json | uv run python -m json.tool > /dev/null
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform cost-report --tenant acme --period day --json | uv run python -m json.tool > /dev/null

@@ -83,6 +83,7 @@ packages = ["agent_platform"]
 
 [[tool.mypy.overrides]]
 module = [
+    "boto3",
     "psycopg",
     "psycopg.*",
 ]
