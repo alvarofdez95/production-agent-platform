@@ -46,3 +46,33 @@ jobs:
           SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform init-db --seed-demo-tenants
           SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform create-key --tenant acme --role operator --mode test --json | uv run python -m json.tool > /dev/null
           SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform cost-report --tenant acme --period day --json | uv run python -m json.tool > /dev/null
+
+  terraform-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Terraform format check
+        working-directory: infra/terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init (no backend) and validate
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build hardened multi-stage container image
+        run: docker build --tag production-agent-platform:ci .

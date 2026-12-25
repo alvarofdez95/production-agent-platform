@@ -1,0 +1,84 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: agent_platform
+      POSTGRES_USER: agent_app
+      POSTGRES_PASSWORD: ${LOCAL_POSTGRES_PASSWORD:-local_compose_postgres_pass}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_app -d agent_platform"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: local
+      STORAGE_BACKEND: postgres
+      DATABASE_URL: postgresql://agent_app:${LOCAL_POSTGRES_PASSWORD:-local_compose_postgres_pass}@postgres:5432/agent_platform
+    command: ["agent-platform", "init-db", "--seed-demo-tenants"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      ENVIRONMENT: local
+      HOST: 0.0.0.0
+      PORT: 8000
+      STORAGE_BACKEND: postgres
+      DATABASE_URL: postgresql://agent_app:${LOCAL_POSTGRES_PASSWORD:-local_compose_postgres_pass}@postgres:5432/agent_platform
+      REDIS_URL: redis://valkey:6379/0
+      LLM_DEFAULT_PROVIDER: ${LLM_DEFAULT_PROVIDER:-mock}
+      LLM_DEFAULT_MODEL: ${LLM_DEFAULT_MODEL:-mock:deterministic-v1}
+      AWS_REGION: eu-west-1
+      AUDIT_LOGGING_ENABLED: "true"
+      AI_ACT_ART50_ENABLED: "true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    depends_on:
+      - api
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
