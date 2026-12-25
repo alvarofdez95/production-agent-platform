@@ -1,0 +1,97 @@
+name: Deploy AWS ECS (OIDC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target AWS environment (dev or prod)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - prod
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-1
+
+jobs:
+  deploy-ecs:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AWS_DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via IAM OIDC (keyless)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push immutable container image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY_NAME }}
+          IMAGE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          docker build --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Run PostgreSQL RLS migration task on ECS
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          ECS_TASK_DEF: ${{ vars.ECS_TASK_DEFINITION_FAMILY }}
+          PRIVATE_SUBNETS: ${{ vars.ECS_PRIVATE_SUBNET_IDS }}
+          ECS_SECURITY_GROUP: ${{ vars.ECS_SECURITY_GROUP_ID }}
+        run: |
+          aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition "$ECS_TASK_DEF" \
+            --network-configuration "awsvpcConfiguration={subnets=[$PRIVATE_SUBNETS],securityGroups=[$ECS_SECURITY_GROUP],assignPublicIp=DISABLED}" \
+            --overrides '{"containerOverrides":[{"name":"api","command":["agent-platform","init-db"]}]}'
+
+      - name: Trigger rolling ECS service update and wait for stability
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE_NAME }}
+        run: |
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --force-new-deployment
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE"
+
+      - name: Install uv for post-deploy evaluation
+        if: ${{ vars.PLATFORM_BASE_URL != '' }}
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run post-deploy evaluation gate against live ALB
+        if: ${{ vars.PLATFORM_BASE_URL != '' }}
+        env:
+          PLATFORM_BASE_URL: ${{ vars.PLATFORM_BASE_URL }}
+          PLATFORM_EVAL_API_KEY: ${{ secrets.PLATFORM_EVAL_API_KEY }}
+        run: |
+          uv python install 3.12
+          uv sync --locked
+          uv run agent-platform-eval \
+            --base-url "$PLATFORM_BASE_URL" \
+            --api-key "$PLATFORM_EVAL_API_KEY" \
+            --fail-under-quality 0.95 \
+            --require-zero-security-leaks \
+            --max-suite-cost-usd 0.50
