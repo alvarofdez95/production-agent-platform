@@ -100,6 +100,10 @@ class AgentRunResult(BaseModel):
     pending_approval: PendingApprovalSummary | None = None
     hitl_decision: Literal["approve", "reject"] | None = None
     total_cost_micro_usd: int = 0
+    total_tokens: int = 0
+    steps_executed: int = 0
+    ai_act_notice: str = ""
+    audit_trail: tuple[str, ...] = ()
     tool_calls_executed: tuple[str, ...] = ()
     created_at: datetime = Field(default_factory=utc_now)
 
@@ -133,4 +137,5 @@ class AgentGraphState(TypedDict, total=False):
     model_used: str
     was_fallback: bool
     total_cost_micro_usd: int
+    total_tokens: int
     tool_calls_executed: list[str]

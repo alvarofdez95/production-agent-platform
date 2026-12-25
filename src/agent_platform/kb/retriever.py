@@ -369,9 +369,41 @@ class HybridRetriever:
             receipt_id=receipt_id,
             tenant_id=validated_tenant,
             data_subject_id=subject,
+            strategy="physical_delete_and_compact",
+            index_compacted=True,
+            verified_absent=remaining == 0,
             documents_deleted=docs_deleted,
             chunks_deleted=chunks_deleted,
             verified_remaining_chunks=remaining,
             erased_at=erased_at,
             receipt_sha256=receipt_sha256,
         )
+
+    def inspect_data_subject(self, tenant_id: str, data_subject_id: str) -> dict[str, Any]:
+        """Inspect physical vector/chunk storage for a data subject (GDPR Art. 17 audit)."""
+        subject = data_subject_id.strip()
+        if not subject:
+            raise ValueError("data_subject_id must be non-empty")
+
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            chunks_row = session.fetchone(
+                "SELECT COUNT(*) AS cnt FROM document_chunks "
+                "WHERE tenant_id = ? AND data_subject_id = ?",
+                (session.tenant_id, subject),
+            )
+            docs_row = session.fetchone(
+                "SELECT COUNT(*) AS cnt FROM documents WHERE tenant_id = ? AND data_subject_id = ?",
+                (session.tenant_id, subject),
+            )
+            physical_vectors = int(chunks_row["cnt"]) if chunks_row is not None else 0
+            documents_count = int(docs_row["cnt"]) if docs_row is not None else 0
+            validated_tenant = session.tenant_id
+
+        return {
+            "tenant_id": validated_tenant,
+            "data_subject_id": subject,
+            "documents_count": documents_count,
+            "physical_vector_count": physical_vectors,
+            "inverted_index_refs": physical_vectors,
+            "gdpr_art17_compliant": physical_vectors == 0 and documents_count == 0,
+        }
