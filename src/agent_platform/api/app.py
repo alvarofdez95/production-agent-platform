@@ -793,6 +793,21 @@ def create_app(
             )
         return {"status": "deleted", "doc_id": doc_id, "tenant_id": principal.tenant_id}
 
+    def _format_kb_hits(hits: list[Any]) -> list[dict[str, Any]]:
+        formatted: list[dict[str, Any]] = []
+        for hit in hits:
+            dumped = hit.model_dump(mode="json")
+            dumped["chunk"] = {
+                "chunk_id": dumped["chunk_id"],
+                "doc_id": dumped["doc_id"],
+                "tenant_id": dumped["tenant_id"],
+                "title": dumped["title"],
+                "content": dumped["content"],
+                "data_subject_id": dumped.get("data_subject_id"),
+            }
+            formatted.append(dumped)
+        return formatted
+
     @app.post("/v1/kb/search", tags=["kb"])
     async def search_kb(
         body: KBSearchRequest,
@@ -808,7 +823,27 @@ def create_app(
             "tenant_id": principal.tenant_id,
             "query": body.query,
             "count": len(hits),
-            "hits": [hit.model_dump(mode="json") for hit in hits],
+            "hits": _format_kb_hits(hits),
+        }
+
+    @app.get("/v1/kb/search", tags=["kb"])
+    async def search_kb_get(
+        query: Annotated[str, Query(min_length=1, max_length=2000)],
+        principal: Annotated[Principal, Depends(require_role(Role.VIEWER))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+        top_k: Annotated[int, Query(ge=1, le=20)] = 5,
+    ) -> dict[str, Any]:
+        """Tenant-scoped GET search ignoring any untrusted client tenant/soft-delete params."""
+        hits = container.tools.retriever.search(
+            principal.tenant_id,
+            query,
+            top_k=top_k,
+        )
+        return {
+            "tenant_id": principal.tenant_id,
+            "query": query,
+            "count": len(hits),
+            "hits": _format_kb_hits(hits),
         }
 
     @app.post("/v1/gdpr/erasure", tags=["gdpr"])
@@ -834,6 +869,18 @@ def create_app(
         )
         return receipt.model_dump(mode="json")
 
+    @app.get("/v1/gdpr/subjects/{data_subject_id}", tags=["gdpr"])
+    async def inspect_gdpr_subject(
+        data_subject_id: str,
+        principal: Annotated[Principal, Depends(require_role(Role.TENANT_ADMIN))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> dict[str, Any]:
+        """Verify physical vector and document absence for GDPR Art. 17 compliance audits."""
+        return container.tools.retriever.inspect_data_subject(
+            principal.tenant_id,
+            data_subject_id,
+        )
+
     # ------------------------------------------------------------------
     # Governed tools (MCP v2 + SQL AST)
     # ------------------------------------------------------------------
@@ -841,12 +888,34 @@ def create_app(
     async def list_mcp_tools(
         principal: Annotated[Principal, Depends(require_role(Role.VIEWER))],
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
+        include_hitl: Annotated[bool, Query()] = False,
     ) -> dict[str, Any]:
+        """Expose least-privilege read-only MCP tools by default (OWASP MCP02)."""
         descriptors = container.tools.mcp_bus.list_tools()
+        if not include_hitl:
+            descriptors = [
+                d
+                for d in descriptors
+                if not d.is_write and not d.requires_approval and not d.is_external_sink
+            ]
+        tools_payload: list[dict[str, Any]] = []
+        for desc in descriptors:
+            read_only = not desc.is_write and not desc.requires_approval
+            destructive = desc.is_write and desc.requires_approval
+            dumped = desc.model_dump(mode="json")
+            dumped["read_only"] = read_only
+            dumped["destructive"] = destructive
+            dumped["open_world"] = desc.is_external_sink
+            dumped["annotations"] = {
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "openWorldHint": desc.is_external_sink,
+            }
+            tools_payload.append(dumped)
         return {
             "tenant_id": principal.tenant_id,
-            "count": len(descriptors),
-            "tools": [desc.model_dump(mode="json") for desc in descriptors],
+            "count": len(tools_payload),
+            "tools": tools_payload,
         }
 
     @app.post("/v1/tools/mcp/call", tags=["tools"])
@@ -855,11 +924,12 @@ def create_app(
         principal: Annotated[Principal, Depends(require_role(Role.OPERATOR))],
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
     ) -> dict[str, Any]:
+        is_tainted = body.tainted or body.context_tainted
         tool_ctx = ToolContext(
             principal=principal,
             run_id=body.run_id,
-            tainted=body.tainted,
-            taint_sources=("api_context_tainted",) if body.tainted else (),
+            tainted=is_tainted,
+            taint_sources=("api_context_tainted",) if is_tainted else (),
             hitl_token=body.hitl_token,
         )
         output = await container.tools.mcp_bus.call_tool(

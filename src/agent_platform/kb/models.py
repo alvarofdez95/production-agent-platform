@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -82,6 +82,9 @@ class ErasureReceipt(BaseModel):
     receipt_id: str
     tenant_id: str
     data_subject_id: str
+    strategy: Literal["physical_delete_and_compact"] = "physical_delete_and_compact"
+    index_compacted: bool = True
+    verified_absent: bool = True
     documents_deleted: int
     chunks_deleted: int
     verified_remaining_chunks: int

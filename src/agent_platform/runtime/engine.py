@@ -43,6 +43,8 @@ from agent_platform.security.hitl import (
 )
 from agent_platform.security.mcp_policy import MCPPolicyError, TaintGuard
 from agent_platform.security.prompt_boundary import (
+    AI_ACT_ART50_NOTICE_EN,
+    AI_ACT_ART50_NOTICE_ES,
     EvidenceItem,
     TrustLevel,
     detect_prompt_injection,
@@ -707,6 +709,9 @@ class AgentRuntimeEngine:
                     "total_cost_micro_usd": (
                         int(state.get("total_cost_micro_usd", 0)) + gw_result.cost_micro_usd
                     ),
+                    "total_tokens": (
+                        int(state.get("total_tokens", 0)) + usage.input_tokens + usage.output_tokens
+                    ),
                 }
 
         return _synthesize_node
@@ -731,6 +736,7 @@ class AgentRuntimeEngine:
                     require_art50=self._settings.ai_act_art50_enabled,
                 )
                 total_cost = int(state.get("total_cost_micro_usd", 0))
+                total_tokens = int(state.get("total_tokens", 0))
                 repaired = False
                 final_answer = draft
 
@@ -766,6 +772,7 @@ class AgentRuntimeEngine:
                     final_answer = outcome.repaired_text
                     validation = outcome.validation
                     total_cost += outcome.repair_cost_micro_usd
+                    total_tokens += outcome.repair_input_tokens + outcome.repair_output_tokens
                     if outcome.repair_provider and outcome.repair_model:
                         self._metrics.record_llm_usage(
                             provider=outcome.repair_provider,
@@ -809,6 +816,7 @@ class AgentRuntimeEngine:
                     "repaired": repaired,
                     "status": "completed",
                     "total_cost_micro_usd": total_cost,
+                    "total_tokens": total_tokens,
                 }
 
         return _validate_or_repair_node
@@ -849,6 +857,16 @@ class AgentRuntimeEngine:
         status: Literal["completed", "awaiting_approval"] = (
             "awaiting_approval" if state.get("status") == "awaiting_approval" else "completed"
         )
+        lang: Literal["es", "en"] = state.get("lang", "es")
+        ai_act_notice = (
+            (AI_ACT_ART50_NOTICE_ES if lang == "es" else AI_ACT_ART50_NOTICE_EN)
+            if self._settings.ai_act_art50_enabled
+            else ""
+        )
+        executed_tools = tuple(state.get("tool_calls_executed", []))
+        steps_executed = len(executed_tools) + (1 if status == "awaiting_approval" else 2)
+        audit_events = self._audit.list_events(state["tenant_id"], run_id=state["run_id"])
+        audit_trail = tuple(f"{ev.event_type}:{ev.event_hash[:12]}" for ev in audit_events)
         return AgentRunResult(
             run_id=state["run_id"],
             tenant_id=state["tenant_id"],
@@ -864,7 +882,11 @@ class AgentRuntimeEngine:
             pending_approval=pending_approval,
             hitl_decision=state.get("hitl_decision"),
             total_cost_micro_usd=int(state.get("total_cost_micro_usd", 0)),
-            tool_calls_executed=tuple(state.get("tool_calls_executed", [])),
+            total_tokens=int(state.get("total_tokens", 0)),
+            steps_executed=steps_executed,
+            ai_act_notice=ai_act_notice,
+            audit_trail=audit_trail,
+            tool_calls_executed=executed_tools,
         )
 
     async def run_agent(
@@ -936,6 +958,7 @@ class AgentRuntimeEngine:
             "model_used": primary_model,
             "was_fallback": False,
             "total_cost_micro_usd": 0,
+            "total_tokens": 0,
             "tool_calls_executed": [],
         }
 
@@ -1151,6 +1174,7 @@ class AgentRuntimeEngine:
                 "model_used": checkpoint.primary_model,
                 "was_fallback": False,
                 "total_cost_micro_usd": checkpoint.total_cost_micro_usd,
+                "total_tokens": 0,
                 "tool_calls_executed": executed_tools,
             }
             resume_graph = self._compiled_resume_graphs[spec.agent_id]

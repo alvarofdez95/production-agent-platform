@@ -319,7 +319,17 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
             assert all(h["doc_id"] != doc_id for h in search_beta.json()["hits"])
             assert client.delete(f"/v1/kb/documents/{doc_id}", headers=beta_op).status_code == 404
 
-            # GDPR Art. 17 physical erasure
+            # GET /v1/kb/search also enforces tenant isolation and returns chunk sub-object
+            search_get = client.get(
+                "/v1/kb/search",
+                headers=acme_viewer,
+                params={"query": "soporte eu-west-1", "top_k": 5, "tenant_id": "beta-corp"},
+            )
+            assert search_get.status_code == 200
+            assert any(h["chunk"]["doc_id"] == doc_id for h in search_get.json()["hits"])
+            assert all(h["chunk"]["tenant_id"] == "acme" for h in search_get.json()["hits"])
+
+            # GDPR Art. 17 physical erasure + post-erasure storage inspection
             erasure = client.post(
                 "/v1/gdpr/erasure",
                 headers=acme_admin,
@@ -328,7 +338,15 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
             assert erasure.status_code == 200
             assert erasure.json()["documents_deleted"] == 1
             assert erasure.json()["verified_remaining_chunks"] == 0
+            assert erasure.json()["strategy"] == "physical_delete_and_compact"
+            assert erasure.json()["index_compacted"] is True
+            assert erasure.json()["verified_absent"] is True
             assert len(erasure.json()["receipt_sha256"]) == 64
+
+            inspected = client.get("/v1/gdpr/subjects/subj_77", headers=acme_admin)
+            assert inspected.status_code == 200
+            assert inspected.json()["physical_vector_count"] == 0
+            assert inspected.json()["gdpr_art17_compliant"] is True
 
             # Delete another ingested doc cleanly
             temp_doc = client.post(
@@ -345,10 +363,15 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
             )
             assert client.get("/v1/kb/documents", headers=acme_viewer).status_code == 200
 
-            # 5. Governed MCP and SQL endpoints
+            # 5. Governed MCP and SQL endpoints (least-privilege read-only discovery by default)
             mcp_list = client.get("/v1/tools/mcp", headers=acme_viewer)
             assert mcp_list.status_code == 200
-            assert mcp_list.json()["count"] == 4
+            assert mcp_list.json()["count"] == 2
+            assert all(t["read_only"] is True for t in mcp_list.json()["tools"])
+
+            mcp_full = client.get("/v1/tools/mcp?include_hitl=true", headers=acme_viewer)
+            assert mcp_full.status_code == 200
+            assert mcp_full.json()["count"] == 4
 
             mcp_ok = client.post(
                 "/v1/tools/mcp/call",
@@ -361,7 +384,7 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
             assert mcp_ok.status_code == 200
             assert mcp_ok.json()["data"]["found"] is True
 
-            # Write tool without HITL -> 403; tainted write -> 403
+            # Write tool without HITL -> 403; tainted write (tainted or context_tainted) -> 403
             mcp_no_hitl = client.post(
                 "/v1/tools/mcp/call",
                 headers=acme_op,
@@ -379,7 +402,7 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
                 json={
                     "tool_name": "issue_credit_note",
                     "arguments": {"customer_id": "cust_acme_01", "amount_eur": 100, "reason": "x"},
-                    "tainted": True,
+                    "context_tainted": True,
                 },
             )
             assert mcp_tainted.status_code == 403

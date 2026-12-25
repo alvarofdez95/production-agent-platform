@@ -155,6 +155,7 @@ class MCPToolCallRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     run_id: str = Field(default="direct-mcp-call", min_length=1, max_length=64)
     tainted: bool = False
+    context_tainted: bool = False
     hitl_token: HITLApprovalToken | None = None
 
 
