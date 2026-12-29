@@ -15,6 +15,7 @@ from agent_platform.security.hitl import HITLTokenSigner
 from agent_platform.security.mcp_policy import MCPPolicyError, MCPToolDescriptor, MCPToolPolicy
 from agent_platform.security.prompt_boundary import EvidenceItem, TrustLevel
 from agent_platform.storage.database import DatabaseBackend
+from agent_platform.storage.repositories import CreditNoteRecord, CreditNoteRepository
 from agent_platform.tools.protocol import ToolContext, ToolOutput
 
 _COMPLIANCE_CONTROLS: tuple[dict[str, str], ...] = (
@@ -154,7 +155,7 @@ class GovernedMCPToolBus:
             "issue_credit_note": self._handle_issue_credit_note,
             "archive_customer_account": self._handle_archive_customer_account,
         }
-        self._issued_credit_notes: list[dict[str, Any]] = []
+        self._credit_notes = CreditNoteRepository(backend)
         self._mcp_server = self._build_mcp_server()
 
     def _build_mcp_server(self) -> MCPServer:
@@ -276,20 +277,29 @@ class GovernedMCPToolBus:
                 error_code="mcp_resource_not_found",
             )
 
-        credit_note = {
-            "credit_note_id": f"cn_{uuid.uuid4().hex[:12]}",
-            "tenant_id": context.principal.tenant_id,
-            "customer_id": customer_id,
-            "company_name": str(customer["company_name"]),
-            "amount_eur": round(amount_eur, 2),
-            "reason": reason,
-            "approved_by_token": (
+        credit_note_record = CreditNoteRecord(
+            credit_note_id=f"cn_{uuid.uuid4().hex[:12]}",
+            tenant_id=context.principal.tenant_id,
+            customer_id=customer_id,
+            company_name=str(customer["company_name"]),
+            amount_eur=round(amount_eur, 2),
+            reason=reason,
+            approved_by_token=(
                 context.hitl_token.approval_id if context.hitl_token is not None else None
             ),
-            "status": "issued",
+            status="issued",
+        )
+        self._credit_notes.create_credit_note(context.principal.tenant_id, credit_note_record)
+        return {
+            "credit_note_id": credit_note_record.credit_note_id,
+            "tenant_id": credit_note_record.tenant_id,
+            "customer_id": credit_note_record.customer_id,
+            "company_name": credit_note_record.company_name,
+            "amount_eur": credit_note_record.amount_eur,
+            "reason": credit_note_record.reason,
+            "approved_by_token": credit_note_record.approved_by_token,
+            "status": credit_note_record.status,
         }
-        self._issued_credit_notes.append(credit_note)
-        return credit_note
 
     async def _handle_archive_customer_account(
         self, arguments: dict[str, Any], context: ToolContext

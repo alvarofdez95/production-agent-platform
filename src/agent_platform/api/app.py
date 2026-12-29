@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -39,9 +40,12 @@ from agent_platform.auth import (
     AuthError,
     InMemorySlidingWindowRateLimiter,
     Principal,
+    RateLimitDecision,
     RateLimiter,
     RateLimitExceededError,
+    RedisSlidingWindowRateLimiter,
     Role,
+    create_redis_rate_limiter,
     extract_idempotency_key,
     generate_api_key,
     require_principal,
@@ -241,7 +245,18 @@ def create_app(
             exporter_mode=effective_settings.otel_exporter,
         )
         metrics = PlatformMetrics()
-        active_limiter: RateLimiter = rate_limiter or InMemorySlidingWindowRateLimiter()
+        owns_limiter = rate_limiter is None
+        if rate_limiter is not None:
+            active_limiter: RateLimiter = rate_limiter
+        elif (
+            effective_settings.redis_url is not None
+            and effective_settings.redis_url.get_secret_value().strip()
+        ):
+            active_limiter = create_redis_rate_limiter(
+                effective_settings.redis_url.get_secret_value().strip()
+            )
+        else:
+            active_limiter = InMemorySlidingWindowRateLimiter()
         authenticator = Authenticator(
             settings=effective_settings,
             store=StorageAuthStore(active_backend),
@@ -280,6 +295,8 @@ def create_app(
             yield
         finally:
             telemetry.shutdown()
+            if owns_limiter and isinstance(active_limiter, RedisSlidingWindowRateLimiter):
+                await active_limiter.close()
             if owns_backend:
                 active_backend.close()
 
@@ -303,7 +320,13 @@ def create_app(
             "Idempotency-Key",
             "X-Request-ID",
         ],
-        expose_headers=["X-Request-ID", "Retry-After"],
+        expose_headers=[
+            "X-Request-ID",
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+        ],
     )
 
     @app.middleware("http")
@@ -313,11 +336,16 @@ def create_app(
     ) -> Response:
         request_id = request.headers.get("X-Request-ID") or f"req_{uuid.uuid4().hex[:16]}"
         content_length = request.headers.get("content-length")
-        if (
-            content_length
+        too_large = (
+            content_length is not None
             and content_length.isdigit()
             and int(content_length) > _MAX_REQUEST_BODY_BYTES
-        ):
+        )
+        if not too_large and request.method in {"POST", "PUT", "PATCH"} and content_length is None:
+            body_bytes = await request.body()
+            too_large = len(body_bytes) > _MAX_REQUEST_BODY_BYTES
+
+        if too_large:
             response: Response = _error_response(
                 status_code=413,
                 code="payload_too_large",
@@ -325,6 +353,12 @@ def create_app(
             )
         else:
             response = await call_next(request)
+
+        rate_decision = getattr(request.state, "rate_limit_decision", None)
+        if isinstance(rate_decision, RateLimitDecision):
+            response.headers["X-RateLimit-Limit"] = str(rate_decision.limit)
+            response.headers["X-RateLimit-Remaining"] = str(rate_decision.remaining)
+            response.headers["X-RateLimit-Reset"] = str(rate_decision.reset_after_seconds)
 
         response.headers["X-Request-ID"] = request_id
         response.headers["Content-Security-Policy"] = _STRICT_CSP
@@ -423,21 +457,42 @@ def create_app(
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
     ) -> Response:
         db_ok = container.backend.ping()
+        redis_ok: bool | None = None
+        if isinstance(container.rate_limiter, RedisSlidingWindowRateLimiter):
+            redis_ok = await container.rate_limiter.ping()
+        all_ok = db_ok and (redis_ok is not False)
         payload = ReadinessResponse(
-            status="ready" if db_ok else "degraded",
+            status="ready" if all_ok else "degraded",
             database_ok=db_ok,
+            redis_ok=redis_ok,
             providers=list(container.gateway.registered_providers()),
             circuit_breakers=container.gateway.circuit_snapshot(),
         )
         return JSONResponse(
-            status_code=200 if db_ok else 503,
+            status_code=200 if all_ok else 503,
             content=payload.model_dump(),
         )
 
     @app.get("/metrics", tags=["system"])
     async def metrics_endpoint(
+        request: Request,
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
     ) -> Response:
+        required_secret = container.settings.metrics_auth_token
+        if required_secret is not None and required_secret.get_secret_value().strip():
+            expected = required_secret.get_secret_value().strip()
+            provided = (request.headers.get("X-Metrics-Token") or "").strip()
+            if not provided:
+                auth_header = (request.headers.get("Authorization") or "").strip()
+                scheme, _, val = auth_header.partition(" ")
+                if scheme.lower() == "bearer":
+                    provided = val.strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                return _error_response(
+                    status_code=401,
+                    code="metrics_unauthorized",
+                    message="Valid metrics token required",
+                )
         body, content_type = container.metrics.render_prometheus_text()
         return Response(content=body, media_type=content_type)
 
