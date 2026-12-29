@@ -59,6 +59,30 @@ class PlatformMetrics:
             ["tenant_id"],
             registry=self._registry,
         )
+        self.http_requests_total = Counter(
+            "http_requests_total",
+            "Total HTTP requests handled by method, route, and status code.",
+            ["method", "route", "status_code"],
+            registry=self._registry,
+        )
+        self.http_request_duration_seconds = Histogram(
+            "http_request_duration_seconds",
+            "HTTP request processing duration in seconds.",
+            ["method", "route"],
+            registry=self._registry,
+        )
+        self.rate_limit_blocks_total = Counter(
+            "rate_limit_blocks_total",
+            "Total rate-limit HTTP 429 rejections per tenant.",
+            ["tenant_id"],
+            registry=self._registry,
+        )
+        self.llm_circuit_breaker_state = Gauge(
+            "llm_circuit_breaker_state",
+            "LLM provider circuit breaker state (0=closed, 1=half_open, 2=open).",
+            ["provider"],
+            registry=self._registry,
+        )
 
     @property
     def registry(self) -> CollectorRegistry:
@@ -107,6 +131,34 @@ class PlatformMetrics:
 
     def set_hitl_pending(self, *, tenant_id: str, pending_count: int) -> None:
         self.hitl_pending_gauge.labels(tenant_id=tenant_id).set(max(0, pending_count))
+
+    def record_http_request(
+        self,
+        *,
+        method: str,
+        route: str,
+        status_code: int,
+        duration_seconds: float,
+    ) -> None:
+        self.http_requests_total.labels(
+            method=method.upper(),
+            route=route,
+            status_code=str(status_code),
+        ).inc()
+        self.http_request_duration_seconds.labels(
+            method=method.upper(),
+            route=route,
+        ).observe(max(0.0, duration_seconds))
+
+    def record_rate_limit_block(self, *, tenant_id: str = "unknown") -> None:
+        self.rate_limit_blocks_total.labels(tenant_id=tenant_id).inc()
+
+    def sync_circuit_breakers(self, snapshot: dict[str, str]) -> None:
+        state_map = {"closed": 0, "half_open": 1, "open": 2}
+        for provider, state in snapshot.items():
+            self.llm_circuit_breaker_state.labels(provider=provider).set(
+                state_map.get(state.lower(), 0)
+            )
 
     def render_prometheus_text(self) -> tuple[bytes, str]:
         """Render the isolated registry into Prometheus exposition format."""
