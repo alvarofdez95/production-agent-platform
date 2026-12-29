@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,8 +28,8 @@ _EU_IBAN_LENGTHS: dict[str, int] = {
     "SE": 24,
 }
 
-_IBAN_PATTERN = re.compile(
-    r"\b([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]){11,30})\b",
+_IBAN_PREFIX_PATTERN = re.compile(
+    r"\b([A-Z]{2}\d{2})(?=[\s-]?[A-Z0-9])",
     re.IGNORECASE,
 )
 _EMAIL_PATTERN = re.compile(
@@ -105,6 +106,18 @@ class PIIRedactionResult(BaseModel):
     mode: Literal["mask", "pseudonymize"] = "mask"
 
 
+def _strip_cf_with_index_map(text: str) -> tuple[str, list[int]]:
+    """Strip Unicode Cf stealth characters while preserving original character indices."""
+    chars: list[str] = []
+    index_map: list[int] = []
+    for idx, ch in enumerate(text):
+        if unicodedata.category(ch) == "Cf":
+            continue
+        chars.append(ch)
+        index_map.append(idx)
+    return "".join(chars), index_map
+
+
 class PIIRedactor:
     """Configurable PII redactor supporting masking and tenant-scoped pseudonymization."""
 
@@ -112,65 +125,98 @@ class PIIRedactor:
         self._pseudonym_secret = pseudonym_secret
 
     def detect(self, text: str) -> list[PIIMatch]:
-        """Detect validated non-overlapping Spanish/EU PII spans."""
+        """Detect validated non-overlapping Spanish/EU PII spans, resilient to Cf zero-width."""
+        clean_text, index_map = _strip_cf_with_index_map(text)
+        if not clean_text:
+            return []
+
+        def _orig_span(c_start: int, c_end: int) -> tuple[int, int]:
+            return index_map[c_start], index_map[c_end - 1] + 1
+
         candidates: list[PIIMatch] = []
 
-        for match in _IBAN_PATTERN.finditer(text):
-            raw = match.group(1)
+        for match in _IBAN_PREFIX_PATTERN.finditer(clean_text):
+            country = match.group(1)[:2].upper()
+            expected_len = _EU_IBAN_LENGTHS.get(country)
+            if expected_len is None:
+                continue
+            c_start = match.start(1)
+            pos = match.end(1)
+            alnum_count = 4
+            length = len(clean_text)
+            while pos < length and alnum_count < expected_len:
+                ch = clean_text[pos]
+                if ch.isalnum():
+                    alnum_count += 1
+                    pos += 1
+                elif ch in {" ", "-"} and pos + 1 < length and clean_text[pos + 1].isalnum():
+                    pos += 1
+                else:
+                    break
+            if alnum_count != expected_len:
+                continue
+            if pos < length and clean_text[pos].isalnum():
+                continue
+            raw = clean_text[c_start:pos]
             if is_valid_eu_iban(raw):
                 canonical = re.sub(r"[-\s]", "", raw.upper())
+                orig_start, orig_end = _orig_span(c_start, pos)
                 candidates.append(
                     PIIMatch(
                         entity_type="IBAN",
-                        start=match.start(1),
-                        end=match.end(1),
+                        start=orig_start,
+                        end=orig_end,
                         canonical_value=canonical,
                     )
                 )
 
-        for match in _EMAIL_PATTERN.finditer(text):
+        for match in _EMAIL_PATTERN.finditer(clean_text):
+            orig_start, orig_end = _orig_span(match.start(), match.end())
             candidates.append(
                 PIIMatch(
                     entity_type="EMAIL",
-                    start=match.start(),
-                    end=match.end(),
+                    start=orig_start,
+                    end=orig_end,
                     canonical_value=match.group(0).lower(),
                 )
             )
 
-        for match in _NIE_PATTERN.finditer(text):
+        for match in _NIE_PATTERN.finditer(clean_text):
             raw = match.group(0)
             if is_valid_spanish_nie(raw):
                 canonical = re.sub(r"[-\s]", "", raw.upper())
+                orig_start, orig_end = _orig_span(match.start(), match.end())
                 candidates.append(
                     PIIMatch(
                         entity_type="NIE",
-                        start=match.start(),
-                        end=match.end(),
+                        start=orig_start,
+                        end=orig_end,
                         canonical_value=canonical,
                     )
                 )
 
-        for match in _DNI_PATTERN.finditer(text):
+        for match in _DNI_PATTERN.finditer(clean_text):
             raw = match.group(0)
             if is_valid_spanish_dni(raw):
                 canonical = re.sub(r"[-\s]", "", raw.upper())
+                orig_start, orig_end = _orig_span(match.start(), match.end())
                 candidates.append(
                     PIIMatch(
                         entity_type="DNI",
-                        start=match.start(),
-                        end=match.end(),
+                        start=orig_start,
+                        end=orig_end,
                         canonical_value=canonical,
                     )
                 )
 
-        for match in _PHONE_PATTERN.finditer(text):
+        for match in _PHONE_PATTERN.finditer(clean_text):
             canonical = re.sub(r"[\s.-]", "", match.group(0))
+            orig_start, orig_end = _orig_span(match.start(), match.end())
             candidates.append(
                 PIIMatch(
                     entity_type="PHONE",
-                    start=match.start(),
-                    end=match.end(),
+                    start=orig_start,
+                    end=orig_end,
                     canonical_value=canonical,
                 )
             )

@@ -233,6 +233,7 @@ async def test_mcp_tool_bus_rug_pull_poisoning_taint_guard_hitl_and_registry() -
             "issue_credit_note",
             "kb_search",
             "list_compliance_controls",
+            "run_diagnostics",
             "sql_query",
         }
         assert registry.has_tool("kb_search") is True

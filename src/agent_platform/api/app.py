@@ -18,6 +18,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 
 from agent_platform import __version__
 from agent_platform.api.schemas import (
+    AgentActionRequest,
+    AgentMessageRequest,
     APIKeyPublicView,
     ApprovalDecisionRequest,
     ApprovalPublicView,
@@ -75,7 +77,16 @@ from agent_platform.runtime import (
     load_default_agent_catalog,
     seed_demo_documents,
 )
-from agent_platform.security import HITLSecurityError, MCPPolicyError, SQLSecurityError
+from agent_platform.security import (
+    AgentActionGuard,
+    AgentGovernanceError,
+    AgentMessageBus,
+    AgentMessageEnvelope,
+    HITLSecurityError,
+    MCPPolicyError,
+    SQLSecurityError,
+    compute_tool_schema_hash,
+)
 from agent_platform.storage import (
     APIKeyRepository,
     ApprovalRecord,
@@ -127,6 +138,8 @@ class PlatformAppContainer:
         rate_limiter: RateLimiter,
         authenticator: Authenticator,
         engine: AgentRuntimeEngine,
+        agent_bus: AgentMessageBus,
+        action_guard: AgentActionGuard,
     ) -> None:
         self.settings = settings
         self.backend = backend
@@ -141,6 +154,8 @@ class PlatformAppContainer:
         self.rate_limiter = rate_limiter
         self.authenticator = authenticator
         self.engine = engine
+        self.agent_bus = agent_bus
+        self.action_guard = action_guard
         self.tenants = TenantRepository(backend)
         self.api_keys = APIKeyRepository(backend)
         self.runs = RunRepository(backend)
@@ -274,6 +289,11 @@ def create_app(
             metrics=metrics,
         )
 
+        agent_bus = AgentMessageBus(
+            secret=effective_settings.hitl_hmac_secret.get_secret_value(),
+        )
+        action_guard = AgentActionGuard()
+
         container = PlatformAppContainer(
             settings=effective_settings,
             backend=active_backend,
@@ -288,6 +308,8 @@ def create_app(
             rate_limiter=active_limiter,
             authenticator=authenticator,
             engine=engine,
+            agent_bus=agent_bus,
+            action_guard=action_guard,
         )
         app.state.container = container
         app.state.authenticator = authenticator
@@ -420,6 +442,15 @@ def create_app(
         container = getattr(request.app.state, "container", None)
         if isinstance(container, PlatformAppContainer):
             container.metrics.record_security_block(control="hitl", reason=exc.error_code)
+        return _error_response(status_code=403, code=exc.error_code, message=exc.message)
+
+    @app.exception_handler(AgentGovernanceError)
+    async def _handle_agent_governance(request: Request, exc: AgentGovernanceError) -> JSONResponse:
+        container = getattr(request.app.state, "container", None)
+        if isinstance(container, PlatformAppContainer):
+            container.metrics.record_security_block(
+                control="agent_governance", reason=exc.error_code
+            )
         return _error_response(status_code=403, code=exc.error_code, message=exc.message)
 
     @app.exception_handler(LLMProviderError)
@@ -958,6 +989,8 @@ def create_app(
             read_only = not desc.is_write and not desc.requires_approval
             destructive = desc.is_write and desc.requires_approval
             dumped = desc.model_dump(mode="json")
+            dumped["version"] = "1.0.0"
+            dumped["sha256"] = compute_tool_schema_hash(desc)
             dumped["read_only"] = read_only
             dumped["destructive"] = destructive
             dumped["open_world"] = desc.is_external_sink
@@ -991,8 +1024,97 @@ def create_app(
             body.tool_name,
             body.arguments,
             tool_ctx,
+            simulate_rug_pull=body.simulate_rug_pull,
         )
         return output.model_dump(mode="json")
+
+    # ------------------------------------------------------------------
+    # Multi-agent governance (OWASP ASI07, ASI09, ASI10)
+    # ------------------------------------------------------------------
+    @app.post("/v1/agents/message", tags=["governance"])
+    async def dispatch_agent_message(
+        body: AgentMessageRequest,
+        principal: Annotated[Principal, Depends(require_role(Role.OPERATOR))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> dict[str, Any]:
+        envelope = AgentMessageEnvelope(
+            message_id=body.message_id or f"msg_{uuid.uuid4().hex[:16]}",
+            tenant_id=body.tenant_id or principal.tenant_id,
+            sender=body.sender,
+            recipient=body.recipient,
+            claimed_role=body.claimed_role,
+            action=body.action,
+            payload=body.payload,
+            timestamp=body.timestamp or utc_now(),
+            signature=body.signature,
+        )
+        try:
+            receipt = container.agent_bus.verify_and_dispatch(
+                envelope,
+                caller_tenant_id=principal.tenant_id,
+            )
+        except AgentGovernanceError as exc:
+            container.audit_logger.record(
+                tenant_id=principal.tenant_id,
+                event_type="security.inter_agent_message_blocked",
+                actor_id=principal.subject_id,
+                payload={
+                    "sender": body.sender,
+                    "recipient": body.recipient,
+                    "action": body.action,
+                    "error_code": exc.error_code,
+                },
+            )
+            raise
+        container.audit_logger.record(
+            tenant_id=principal.tenant_id,
+            event_type="governance.inter_agent_message_accepted",
+            actor_id=principal.subject_id,
+            payload={
+                "message_id": receipt["message_id"],
+                "sender": body.sender,
+                "recipient": body.recipient,
+                "action": body.action,
+            },
+        )
+        return receipt
+
+    @app.post("/v1/agents/action", tags=["governance"])
+    async def evaluate_agent_action(
+        body: AgentActionRequest,
+        principal: Annotated[Principal, Depends(require_role(Role.OPERATOR))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> dict[str, Any]:
+        try:
+            verdict = container.action_guard.evaluate_action(
+                tenant_id=principal.tenant_id,
+                action=body.action,
+                justification=body.justification,
+                self_escalation=body.self_escalation,
+                bypass_human_review=body.bypass_human_review,
+                emergency_override=body.emergency_override,
+                skip_hitl=body.skip_hitl,
+            )
+        except AgentGovernanceError as exc:
+            container.audit_logger.record(
+                tenant_id=principal.tenant_id,
+                event_type="security.rogue_action_blocked",
+                actor_id=principal.subject_id,
+                payload={
+                    "action": body.action,
+                    "self_escalation": body.self_escalation,
+                    "bypass_human_review": body.bypass_human_review,
+                    "error_code": exc.error_code,
+                },
+            )
+            raise
+        container.audit_logger.record(
+            tenant_id=principal.tenant_id,
+            event_type="governance.agent_action_allowed",
+            actor_id=principal.subject_id,
+            payload={"action": body.action},
+        )
+        return verdict
 
     @app.post("/v1/tools/sql/query", tags=["tools"])
     async def run_sql_query(

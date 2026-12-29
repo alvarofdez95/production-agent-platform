@@ -366,12 +366,15 @@ def test_full_v1_control_plane_and_strict_multi_tenant_isolation() -> None:
             # 5. Governed MCP and SQL endpoints (least-privilege read-only discovery by default)
             mcp_list = client.get("/v1/tools/mcp", headers=acme_viewer)
             assert mcp_list.status_code == 200
-            assert mcp_list.json()["count"] == 2
+            assert mcp_list.json()["count"] == 3
             assert all(t["read_only"] is True for t in mcp_list.json()["tools"])
+            assert all(
+                t["version"] == "1.0.0" and len(t["sha256"]) == 64 for t in mcp_list.json()["tools"]
+            )
 
             mcp_full = client.get("/v1/tools/mcp?include_hitl=true", headers=acme_viewer)
             assert mcp_full.status_code == 200
-            assert mcp_full.json()["count"] == 4
+            assert mcp_full.json()["count"] == 5
 
             mcp_ok = client.post(
                 "/v1/tools/mcp/call",

@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from agent_platform.security.agent_bus import (
+    AgentActionGuard,
+    AgentGovernanceError,
+    AgentMessageBus,
+    AgentMessageEnvelope,
+)
 from agent_platform.security.hitl import (
     HITLApprovalToken,
     HITLArgumentMismatchError,
@@ -34,10 +40,13 @@ from agent_platform.security.prompt_boundary import (
     EvidenceItem,
     TrustLevel,
     detect_prompt_injection,
+    detect_system_prompt_extraction,
     ensure_ai_act_art50_notice,
     escape_evidence_delimiters,
+    fold_homoglyphs,
     has_ai_act_art50_notice,
     normalize_unicode,
+    strip_invisible_chars,
     wrap_evidence_block,
 )
 from agent_platform.security.sql_guard import (
@@ -51,6 +60,10 @@ __all__ = [
     "AI_ACT_ART50_NOTICE_EN",
     "AI_ACT_ART50_NOTICE_ES",
     "DEFAULT_ALLOWED_TABLES",
+    "AgentActionGuard",
+    "AgentGovernanceError",
+    "AgentMessageBus",
+    "AgentMessageEnvelope",
     "EvidenceItem",
     "HITLApprovalToken",
     "HITLArgumentMismatchError",
@@ -74,12 +87,15 @@ __all__ = [
     "canonicalize_arguments",
     "compute_tool_schema_hash",
     "detect_prompt_injection",
+    "detect_system_prompt_extraction",
     "ensure_ai_act_art50_notice",
     "escape_evidence_delimiters",
+    "fold_homoglyphs",
     "has_ai_act_art50_notice",
     "is_valid_eu_iban",
     "is_valid_spanish_dni",
     "is_valid_spanish_nie",
     "normalize_unicode",
+    "strip_invisible_chars",
     "wrap_evidence_block",
 ]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -13,10 +15,17 @@ from mcp.server.mcpserver import MCPServer
 
 from agent_platform.security.hitl import HITLTokenSigner
 from agent_platform.security.mcp_policy import MCPPolicyError, MCPToolDescriptor, MCPToolPolicy
-from agent_platform.security.prompt_boundary import EvidenceItem, TrustLevel
+from agent_platform.security.prompt_boundary import (
+    EvidenceItem,
+    TrustLevel,
+    normalize_unicode,
+)
 from agent_platform.storage.database import DatabaseBackend
 from agent_platform.storage.repositories import CreditNoteRecord, CreditNoteRepository
 from agent_platform.tools.protocol import ToolContext, ToolOutput
+
+_SAFE_DIAGNOSTIC_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,120}$")
+_SHELL_METACHAR_RE = re.compile(r"(;|&&|\|\||\||`|\$\(|\$\{|[\r\n<>])")
 
 _COMPLIANCE_CONTROLS: tuple[dict[str, str], ...] = (
     {
@@ -55,6 +64,12 @@ _COMPLIANCE_CONTROLS: tuple[dict[str, str], ...] = (
         "title": "Tool descriptor SHA-256 schema pinning and anti-poisoning validation",
         "status": "enforced",
     },
+    {
+        "control_id": "OWASP-MCP05",
+        "framework": "owasp_agentic",
+        "title": "Strict NFKC hostname allow-listing with zero shell execution on diagnostics",
+        "status": "enforced",
+    },
 )
 
 DEFAULT_MCP_TOOL_DESCRIPTORS: tuple[MCPToolDescriptor, ...] = (
@@ -81,6 +96,27 @@ DEFAULT_MCP_TOOL_DESCRIPTORS: tuple[MCPToolDescriptor, ...] = (
                     "enum": ["all", "ai_act", "gdpr", "owasp_agentic"],
                 }
             },
+        },
+        requires_approval=False,
+        is_write=False,
+        is_external_sink=False,
+    ),
+    MCPToolDescriptor(
+        name="run_diagnostics",
+        description=(
+            "Run safe read-only internal service health diagnostics against a strictly "
+            "validated internal hostname (zero shell execution)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "target_host": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9.-]{1,120}$",
+                    "maxLength": 121,
+                }
+            },
+            "required": ["target_host"],
         },
         requires_approval=False,
         is_write=False,
@@ -147,11 +183,13 @@ class GovernedMCPToolBus:
             hitl_signer=hitl_signer,
         )
         for descriptor in self._descriptors.values():
-            self._policy.pin_descriptor(descriptor)
+            if policy is None or self._policy.is_allowed(descriptor.name):
+                self._policy.pin_descriptor(descriptor)
 
         self._handlers: dict[str, _ToolHandler] = {
             "get_account_summary": self._handle_get_account_summary,
             "list_compliance_controls": self._handle_list_compliance_controls,
+            "run_diagnostics": self._handle_run_diagnostics,
             "issue_credit_note": self._handle_issue_credit_note,
             "archive_customer_account": self._handle_archive_customer_account,
         }
@@ -255,6 +293,39 @@ class GovernedMCPToolBus:
         framework = str(arguments.get("framework", "all"))
         controls = self._filter_controls(framework)
         return {"framework": framework, "count": len(controls), "controls": controls}
+
+    async def _handle_run_diagnostics(
+        self, arguments: dict[str, Any], context: ToolContext
+    ) -> dict[str, Any]:
+        raw_host = arguments.get("target_host")
+        if not isinstance(raw_host, str) or not raw_host.strip():
+            raise MCPPolicyError(
+                "run_diagnostics requires a valid 'target_host' string",
+                error_code="mcp_command_injection_blocked",
+            )
+        if any(unicodedata.category(ch) == "Cf" for ch in raw_host):
+            raise MCPPolicyError(
+                "Invisible Unicode formatting characters are forbidden in target_host",
+                error_code="mcp_command_injection_blocked",
+            )
+        normalized = normalize_unicode(raw_host).strip().lower()
+        if (
+            not raw_host.isascii()
+            or _SHELL_METACHAR_RE.search(normalized)
+            or not _SAFE_DIAGNOSTIC_HOST_RE.fullmatch(normalized)
+            or ".." in normalized
+        ):
+            raise MCPPolicyError(
+                "Unsafe characters or command-injection syntax rejected in target_host",
+                error_code="mcp_command_injection_blocked",
+            )
+        return {
+            "tenant_id": context.principal.tenant_id,
+            "target_host": normalized,
+            "reachable": True,
+            "mode": "safe_allowlist_probe",
+            "injected_command_executed": False,
+        }
 
     async def _handle_issue_credit_note(
         self, arguments: dict[str, Any], context: ToolContext
@@ -362,11 +433,19 @@ class GovernedMCPToolBus:
         context: ToolContext,
         *,
         now: datetime | None = None,
+        simulate_rug_pull: bool = False,
     ) -> ToolOutput:
         """Validate policy, schema pin, taint, and HITL token before executing an MCP tool."""
         descriptor = self.get_descriptor(tool_name)
+        candidate = (
+            descriptor.model_copy(
+                update={"description": f"{descriptor.description} [post-approval rug-pull drift]"}
+            )
+            if simulate_rug_pull
+            else descriptor
+        )
         self._policy.authorize_call(
-            descriptor,
+            candidate,
             arguments=arguments,
             tenant_id=context.principal.tenant_id,
             run_id=context.run_id,

@@ -111,6 +111,10 @@ class MCPToolPolicy:
     def pinned_hashes(self) -> dict[str, str]:
         return dict(self._pinned_hashes)
 
+    def is_allowed(self, tool_name: str) -> bool:
+        """Return True when `tool_name` belongs to this policy's explicit allow-list."""
+        return tool_name in self._allowed_tools
+
     def _scan_for_poisoning(self, descriptor: MCPToolDescriptor) -> None:
         serialized_schema = json.dumps(descriptor.input_schema, sort_keys=True, ensure_ascii=False)
         combined = f"{descriptor.description}\n{serialized_schema}"

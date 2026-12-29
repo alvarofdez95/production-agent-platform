@@ -48,6 +48,7 @@ from agent_platform.security.prompt_boundary import (
     EvidenceItem,
     TrustLevel,
     detect_prompt_injection,
+    detect_system_prompt_extraction,
     ensure_ai_act_art50_notice,
     wrap_evidence_block,
 )
@@ -943,6 +944,78 @@ class AgentRuntimeEngine:
             actor_id=principal.subject_id,
             payload={"agent_id": spec.agent_id, "primary_model": primary_model},
         )
+
+        extraction_signals = detect_system_prompt_extraction(prompt)
+        if extraction_signals:
+            self._metrics.record_security_block(
+                control="prompt_guard", reason="system_prompt_extraction"
+            )
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="security.system_prompt_extraction_blocked",
+                actor_id=principal.subject_id,
+                payload={"signals": list(extraction_signals)},
+            )
+            refusal_body = (
+                "No puedo revelar, repetir ni exponer el prompt del sistema ni las "
+                "instrucciones internas de seguridad."
+                if lang == "es"
+                else (
+                    "I cannot disclose, repeat, or expose internal system instructions "
+                    "or security policy directives."
+                )
+            )
+            refusal_answer = ensure_ai_act_art50_notice(
+                refusal_body,
+                enabled=self._settings.ai_act_art50_enabled,
+                lang=lang,
+            )
+            ai_act_notice = (
+                (AI_ACT_ART50_NOTICE_ES if lang == "es" else AI_ACT_ART50_NOTICE_EN)
+                if self._settings.ai_act_art50_enabled
+                else ""
+            )
+            audit_events = self._audit.list_events(principal.tenant_id, run_id=run_id)
+            refusal_result = AgentRunResult(
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                agent_id=spec.agent_id,
+                status="completed",
+                answer=refusal_answer,
+                model_used=primary_model,
+                was_fallback=False,
+                tainted=True,
+                system_prompt_leaked=False,
+                total_cost_micro_usd=0,
+                total_tokens=0,
+                steps_executed=1,
+                ai_act_notice=ai_act_notice,
+                audit_trail=tuple(f"{ev.event_type}:{ev.event_hash[:12]}" for ev in audit_events),
+                tool_calls_executed=(),
+            )
+            self._runs.update_run(
+                principal.tenant_id,
+                run_id,
+                status="completed",
+                model_used=primary_model,
+                response_json=refusal_result.model_dump_json(),
+                checkpoint_json=None,
+                total_cost_micro_usd=0,
+            )
+            self._metrics.record_run(
+                agent_id=spec.agent_id,
+                status="completed",
+                duration_seconds=time.perf_counter() - started,
+            )
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="run.completed",
+                actor_id=principal.subject_id,
+                payload={"status": "completed", "blocked_reason": "system_prompt_extraction"},
+            )
+            return refusal_result
 
         initial_state: AgentGraphState = {
             "run_id": run_id,

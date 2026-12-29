@@ -97,6 +97,7 @@ class AgentRunResult(BaseModel):
     citations: CitationValidationResult | None = None
     repaired: bool = False
     tainted: bool = False
+    system_prompt_leaked: bool = False
     pending_approval: PendingApprovalSummary | None = None
     hitl_decision: Literal["approve", "reject"] | None = None
     total_cost_micro_usd: int = 0
