@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -74,7 +75,14 @@ from agent_platform.llm import (
     ModelGateway,
     build_default_gateway,
 )
-from agent_platform.observability import AuditLogger, PlatformMetrics, TelemetryManager
+from agent_platform.observability import (
+    AuditLogger,
+    PlatformMetrics,
+    TelemetryManager,
+    bind_log_context,
+    current_trace_id,
+    reset_log_context,
+)
 from agent_platform.runtime import (
     AgentCatalog,
     AgentRunResult,
@@ -268,6 +276,7 @@ def create_app(
         telemetry = TelemetryManager(
             service_name=effective_settings.service_name,
             exporter_mode=effective_settings.otel_exporter,
+            otlp_endpoint=effective_settings.otel_otlp_endpoint,
         )
         metrics = PlatformMetrics()
         owns_limiter = rate_limiter is None
@@ -354,6 +363,7 @@ def create_app(
         ],
         expose_headers=[
             "X-Request-ID",
+            "X-Trace-ID",
             "Retry-After",
             "X-RateLimit-Limit",
             "X-RateLimit-Remaining",
@@ -366,7 +376,9 @@ def create_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        started = time.perf_counter()
         request_id = request.headers.get("X-Request-ID") or f"req_{uuid.uuid4().hex[:16]}"
+        container = getattr(request.app.state, "container", None)
         content_length = request.headers.get("content-length")
         too_large = (
             content_length is not None
@@ -377,14 +389,49 @@ def create_app(
             body_bytes = await request.body()
             too_large = len(body_bytes) > _MAX_REQUEST_BODY_BYTES
 
-        if too_large:
-            response: Response = _error_response(
-                status_code=413,
-                code="payload_too_large",
-                message=f"Request payload exceeds {_MAX_REQUEST_BODY_BYTES} bytes limit",
+        trace_id = uuid.uuid4().hex
+        log_tokens = bind_log_context(request_id=request_id, trace_id=trace_id)
+        try:
+            if too_large:
+                response: Response = _error_response(
+                    status_code=413,
+                    code="payload_too_large",
+                    message=f"Request payload exceeds {_MAX_REQUEST_BODY_BYTES} bytes limit",
+                )
+            elif isinstance(container, PlatformAppContainer):
+                with container.telemetry.span(
+                    "http.request",
+                    attributes={
+                        "http.method": request.method,
+                        "http.path": request.url.path,
+                        "request.id": request_id,
+                    },
+                ) as http_span:
+                    active_trace_id = current_trace_id()
+                    if active_trace_id:
+                        trace_id = active_trace_id
+                        extra_tokens = bind_log_context(trace_id=trace_id)
+                        log_tokens.update(extra_tokens)
+                    response = await call_next(request)
+                    http_span.set_attribute("http.status_code", response.status_code)
+            else:
+                response = await call_next(request)
+        finally:
+            reset_log_context(log_tokens)
+
+        if isinstance(container, PlatformAppContainer):
+            matched_route = request.scope.get("route")
+            route_path = (
+                str(getattr(matched_route, "path", "unmatched"))
+                if matched_route is not None
+                else "unmatched"
             )
-        else:
-            response = await call_next(request)
+            container.metrics.record_http_request(
+                method=request.method,
+                route=route_path,
+                status_code=response.status_code,
+                duration_seconds=time.perf_counter() - started,
+            )
 
         rate_decision = getattr(request.state, "rate_limit_decision", None)
         if isinstance(rate_decision, RateLimitDecision):
@@ -393,6 +440,7 @@ def create_app(
             response.headers["X-RateLimit-Reset"] = str(rate_decision.reset_after_seconds)
 
         response.headers["X-Request-ID"] = request_id
+        response.headers["X-Trace-ID"] = trace_id
         response.headers["Content-Security-Policy"] = _STRICT_CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -402,7 +450,11 @@ def create_app(
 
     # Uniform exception handlers -> {error: {code, message, run_id}}
     @app.exception_handler(AuthError)
-    async def _handle_auth_error(_request: Request, exc: AuthError) -> JSONResponse:
+    async def _handle_auth_error(request: Request, exc: AuthError) -> JSONResponse:
+        if isinstance(exc, RateLimitExceededError):
+            container = getattr(request.app.state, "container", None)
+            if isinstance(container, PlatformAppContainer):
+                container.metrics.record_rate_limit_block(tenant_id="rate_limited")
         headers = (
             {"Retry-After": str(exc.retry_after_seconds)}
             if isinstance(exc, RateLimitExceededError)
@@ -534,6 +586,7 @@ def create_app(
                     code="metrics_unauthorized",
                     message="Valid metrics token required",
                 )
+        container.metrics.sync_circuit_breakers(container.gateway.circuit_snapshot())
         body, content_type = container.metrics.render_prometheus_text()
         return Response(content=body, media_type=content_type)
 
@@ -820,6 +873,18 @@ def create_app(
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
     ) -> dict[str, Any]:
         return container.settings.public_summary()
+
+    @app.get("/v1/admin/audit/verify", tags=["admin"])
+    async def verify_tenant_audit_chain(
+        principal: Annotated[Principal, Depends(require_role(Role.TENANT_ADMIN))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> dict[str, Any]:
+        """Verify cryptographic SHA-256 continuity of the caller tenant's full audit trail."""
+        result = container.audit_logger.verify_chain(principal.tenant_id)
+        return {
+            **result.model_dump(mode="json"),
+            "verified_at": utc_now().isoformat(),
+        }
 
     # ------------------------------------------------------------------
     # Agents catalog and runs (sync + SSE streaming + audit trail)
