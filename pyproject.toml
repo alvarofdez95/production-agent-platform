@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "production-agent-platform"
-version = "0.1.0"
+version = "0.2.0"
 description = "Production multi-tenant AI agent control plane with PostgreSQL RLS, multi-model LLM failover, micro-USD cost ledger, signed HITL approvals, Hybrid RAG, and AWS Terraform."
 readme = "README.md"
 requires-python = ">=3.12"

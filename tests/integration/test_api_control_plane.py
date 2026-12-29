@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
+from agent_platform import __version__
 from agent_platform.api import create_app
 from agent_platform.auth import (
     InMemorySlidingWindowRateLimiter,
@@ -103,7 +104,7 @@ def test_system_health_ready_metrics_security_headers_and_error_envelope() -> No
         with TestClient(fx.app) as client:
             health = client.get("/health")
             assert health.status_code == 200
-            assert health.json() == {"status": "ok", "version": "0.1.0"}
+            assert health.json() == {"status": "ok", "version": __version__}
             assert "unsafe-inline" not in health.headers["Content-Security-Policy"]
             assert "script-src 'self'" in health.headers["Content-Security-Policy"]
             assert health.headers["X-Content-Type-Options"] == "nosniff"

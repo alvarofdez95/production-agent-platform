@@ -121,6 +121,13 @@ curl -fsS "https://<your-alb-domain>/health"
 curl -fsS "https://<your-alb-domain>/ready"
 ```
 
+### Hardening Checklist for Staging and Production (`v0.2.0`)
+
+* **Dedicated `NOBYPASSRLS` Runtime Database Role:** Run `agent-platform init-db` migrations with the Aurora owner credentials in the one-shot migration task, then bind ECS runtime `DATABASE_URL` to a least-privilege `NOSUPERUSER NOBYPASSRLS` application role granted only `SELECT, INSERT, UPDATE, DELETE` on `public` tables. `create_app()` automatically detects pre-initialized schemas via `to_regclass('public.tenants')` and skips DDL on startup, ensuring PostgreSQL enforces Row-Level Security unconditionally.
+* **Protected Prometheus Metrics:** Set `METRICS_AUTH_TOKEN` in Secrets Manager so `GET /metrics` requires `X-Metrics-Token` or `Authorization: Bearer <token>` (compared in constant time) when scraped by managed Prometheus or ADOT collectors.
+* **OTLP Tracing & JSON Logs:** Set `OTEL_EXPORTER=otlp` and `OTEL_OTLP_ENDPOINT=http://127.0.0.1:4318` (AWS Distro for OpenTelemetry sidecar) to ship non-blocking fail-open traces correlated with `X-Trace-ID` and redacted structured JSON logs in CloudWatch.
+* **Post-Deploy Continuous Evaluation:** `.github/workflows/deploy-aws.yml` runs the 36-case `agent-platform-eval` gate (`--fail-under-quality 0.95 --require-zero-security-leaks --max-suite-cost-usd 0.50`) against `PLATFORM_BASE_URL` automatically after ECS service stability.
+
 ## 6. Clean Teardown (Zero Residual Billing)
 
 When finishing a demo or staging test, destroy all resources cleanly so no hourly Aurora, ALB, or VPC Endpoint charges remain:
