@@ -219,13 +219,15 @@ def get_authenticator(request: Request) -> Authenticator:
 
 
 async def require_principal(
+    request: Request,
     authenticator: Annotated[Authenticator, Depends(get_authenticator)],
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> Principal:
     """FastAPI dependency resolving the authenticated Principal and enforcing rate limits."""
     principal = authenticator.authenticate(api_key=x_api_key, authorization=authorization)
-    await authenticator.enforce_rate_limit(principal)
+    decision = await authenticator.enforce_rate_limit(principal)
+    request.state.rate_limit_decision = decision
     return principal
 
 

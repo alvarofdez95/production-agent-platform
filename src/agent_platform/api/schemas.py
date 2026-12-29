@@ -40,12 +40,13 @@ class HealthResponse(BaseModel):
 
 
 class ReadinessResponse(BaseModel):
-    """Readiness probe verifying storage connectivity and active LLM providers."""
+    """Readiness probe verifying storage, cache connectivity, and active LLM providers."""
 
     model_config = ConfigDict(frozen=True)
 
     status: Literal["ready", "degraded"]
     database_ok: bool
+    redis_ok: bool | None = None
     providers: list[str]
     circuit_breakers: dict[str, str]
 

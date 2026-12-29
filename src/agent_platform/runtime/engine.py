@@ -963,15 +963,37 @@ class AgentRuntimeEngine:
         }
 
         compiled = self._compiled_graphs[spec.agent_id]
-        with self._telemetry.span(
-            "agent.run",
-            attributes={
-                "tenant.id": principal.tenant_id,
-                "agent.id": spec.agent_id,
-                "run.id": run_id,
-            },
-        ):
-            final_state = cast(AgentGraphState, await compiled.ainvoke(initial_state))
+        try:
+            with self._telemetry.span(
+                "agent.run",
+                attributes={
+                    "tenant.id": principal.tenant_id,
+                    "agent.id": spec.agent_id,
+                    "run.id": run_id,
+                },
+            ):
+                final_state = cast(AgentGraphState, await compiled.ainvoke(initial_state))
+        except Exception as exc:
+            duration = time.perf_counter() - started
+            self._runs.update_run(
+                principal.tenant_id,
+                run_id,
+                status="failed",
+                checkpoint_json=None,
+            )
+            self._metrics.record_run(
+                agent_id=spec.agent_id,
+                status="failed",
+                duration_seconds=duration,
+            )
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="run.failed",
+                actor_id=principal.subject_id,
+                payload={"error_type": type(exc).__name__, "message": str(exc)[:240]},
+            )
+            raise
 
         result = self._state_to_result(final_state)
         stored_run = self._runs.get_run(principal.tenant_id, run_id)
@@ -1037,8 +1059,20 @@ class AgentRuntimeEngine:
                 f"Approval '{approval_id}' was already decided ({approval.status})"
             )
 
+        # Atomic conditional claim prevents TOCTOU double-execution across concurrent replicas.
+        claimed = self._approvals.claim_pending_approval(
+            approver_principal.tenant_id,
+            approval_id,
+            claimed_by=approver_principal.subject_id,
+        )
+        if not claimed:
+            raise ApprovalConflictError(
+                f"Approval '{approval_id}' is already being processed or decided"
+            )
+
         run_record = self._runs.get_run(approver_principal.tenant_id, run_id)
         if run_record is None or not run_record.checkpoint_json:
+            self._approvals.release_processing_claim(approver_principal.tenant_id, approval_id)
             raise RunNotFoundError(run_id)
         checkpoint = RunCheckpoint.model_validate_json(run_record.checkpoint_json)
         spec = self._catalog.get(checkpoint.agent_id)
@@ -1093,15 +1127,21 @@ class AgentRuntimeEngine:
                             arguments,
                             tool_ctx,
                         )
-                except MCPPolicyError as exc:
-                    self._metrics.record_security_block(control="mcp_policy", reason=exc.error_code)
-                    self._audit.record(
-                        tenant_id=approver_principal.tenant_id,
-                        run_id=run_id,
-                        event_type="security.hitl_execution_blocked",
-                        actor_id=approver_principal.subject_id,
-                        payload={"approval_id": approval_id, "error_code": exc.error_code},
+                except Exception as exc:
+                    self._approvals.release_processing_claim(
+                        approver_principal.tenant_id, approval_id
                     )
+                    if isinstance(exc, MCPPolicyError):
+                        self._metrics.record_security_block(
+                            control="mcp_policy", reason=exc.error_code
+                        )
+                        self._audit.record(
+                            tenant_id=approver_principal.tenant_id,
+                            run_id=run_id,
+                            event_type="security.hitl_execution_blocked",
+                            actor_id=approver_principal.subject_id,
+                            payload={"approval_id": approval_id, "error_code": exc.error_code},
+                        )
                     raise
 
                 self._approvals.decide_approval(

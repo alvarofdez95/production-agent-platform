@@ -51,6 +51,7 @@ from agent_platform.auth.rate_limit import (
     RateLimitDecision,
     RateLimiter,
     RedisSlidingWindowRateLimiter,
+    create_redis_rate_limiter,
 )
 
 __all__ = [
@@ -81,6 +82,7 @@ __all__ = [
     "TenantQuota",
     "TenantRecord",
     "claims_to_principal",
+    "create_redis_rate_limiter",
     "extract_idempotency_key",
     "generate_api_key",
     "get_authenticator",

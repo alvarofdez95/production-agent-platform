@@ -87,6 +87,7 @@ module = [
     "boto3",
     "psycopg",
     "psycopg.*",
+    "redis",
 ]
 ignore_missing_imports = true
 

@@ -84,6 +84,7 @@ class PlatformSettings(BaseSettings):
     # Compliance and observability
     audit_logging_enabled: bool = True
     ai_act_art50_enabled: bool = True
+    metrics_auth_token: SecretStr | None = None
     otel_exporter: Literal["none", "console", "otlp", "memory"] = "none"
     otel_otlp_endpoint: str | None = None
 
@@ -180,6 +181,7 @@ class PlatformSettings(BaseSettings):
             "mcp_remote_configured": bool(self.mcp_server_url and self.mcp_server_url.strip()),
             "audit_logging_enabled": self.audit_logging_enabled,
             "ai_act_art50_enabled": self.ai_act_art50_enabled,
+            "metrics_auth_configured": _is_secret_configured(self.metrics_auth_token),
             "otel_exporter": self.otel_exporter,
             "cors_allowed_origins": list(self.cors_allowed_origins),
             "default_limits": {

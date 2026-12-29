@@ -631,6 +631,38 @@ class ApprovalRepository:
                 )
         return [self._row_to_record(row) for row in rows]
 
+    def claim_pending_approval(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        *,
+        claimed_by: str,
+    ) -> bool:
+        """Atomically transition a pending approval to 'processing' across replicas."""
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            cursor = session.execute(
+                """
+                UPDATE tool_approvals
+                SET status = 'processing', decided_by = ?
+                WHERE tenant_id = ? AND approval_id = ? AND status = 'pending'
+                """,
+                (claimed_by, session.tenant_id, approval_id),
+            )
+            return cursor.rowcount > 0
+
+    def release_processing_claim(self, tenant_id: str, approval_id: str) -> bool:
+        """Revert a 'processing' claim back to 'pending' if execution aborted before commit."""
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            cursor = session.execute(
+                """
+                UPDATE tool_approvals
+                SET status = 'pending', decided_by = NULL
+                WHERE tenant_id = ? AND approval_id = ? AND status = 'processing'
+                """,
+                (session.tenant_id, approval_id),
+            )
+            return cursor.rowcount > 0
+
     def decide_approval(
         self,
         tenant_id: str,
@@ -647,7 +679,7 @@ class ApprovalRepository:
                 """
                 UPDATE tool_approvals
                 SET status = ?, decided_by = ?, decision_reason = ?, decided_at = ?
-                WHERE tenant_id = ? AND approval_id = ? AND status = 'pending'
+                WHERE tenant_id = ? AND approval_id = ? AND status IN ('pending', 'processing')
                 """,
                 (status, decided_by, decision_reason, timestamp, session.tenant_id, approval_id),
             )
