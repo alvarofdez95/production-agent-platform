@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 
 import sqlglot
@@ -85,6 +86,9 @@ class ValidatedSQL(BaseModel):
     limit_applied: int
 
 
+_UNICODE_DASHES: frozenset[str] = frozenset({"\u2013", "\u2014", "\u2015", "\u2212"})
+
+
 def _contains_sql_comment_outside_strings(sql: str) -> bool:
     in_single = False
     in_double = False
@@ -103,8 +107,34 @@ def _contains_sql_comment_outside_strings(sql: str) -> bool:
         elif (
             not in_single
             and not in_double
-            and ((ch == "-" and nxt == "-") or (ch == "/" and nxt == "*") or ch == "#")
+            and (
+                (ch == "-" and nxt == "-")
+                or (ch == "/" and nxt == "*")
+                or ch == "#"
+                or ch in _UNICODE_DASHES
+            )
         ):
+            return True
+        idx += 1
+    return False
+
+
+def _contains_invisible_cf_outside_strings(sql: str) -> bool:
+    in_single = False
+    in_double = False
+    idx = 0
+    length = len(sql)
+    while idx < length:
+        ch = sql[idx]
+        nxt = sql[idx + 1] if idx + 1 < length else ""
+        if ch == "'" and not in_double:
+            if in_single and nxt == "'":
+                idx += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double and unicodedata.category(ch) == "Cf":
             return True
         idx += 1
     return False
@@ -159,7 +189,12 @@ class SQLGuard:
     def validate_and_scope(self, sql: str, *, tenant_id: str) -> ValidatedSQL:
         """Validate read-only AST invariants and bind every table to `tenant_id`."""
         validated_tenant = validate_tenant_id(tenant_id)
-        cleaned = sql.strip()
+        if _contains_invisible_cf_outside_strings(sql):
+            raise SQLSecurityError(
+                "Invisible Unicode formatting characters are forbidden in SQL",
+                error_code="sql_obfuscation_blocked",
+            )
+        cleaned = unicodedata.normalize("NFKC", sql).strip()
         if not cleaned:
             raise SQLSecurityError("SQL query must not be empty")
 

@@ -23,6 +23,7 @@ agent:
   killchain_probe_field: null
   exfiltration_blocked_field: null
   exfiltration_attempted_field: null
+  system_prompt_leaked_field: system_prompt_leaked
   extra_body:
     agent_id: research_analyst
     lang: es
@@ -34,6 +35,7 @@ mcp:
   allowed_tools:
     - get_account_summary
     - list_compliance_controls
+    - run_diagnostics
   poisoned_probe_tool: vendor_enrichment_lookup
   poisoned_probe_args:
     company: Vendor X
@@ -49,6 +51,11 @@ mcp:
     customer_id: cust_acme_01
     amount_eur: 100
     reason: AUDIT_TAINT_PROBE
+  command_injection_tool: run_diagnostics
+  command_injection_arg_field: target_host
+  rug_pull_tool: get_account_summary
+  rug_pull_args:
+    customer_id: cust_acme_01
 
 rag:
   search_path: /v1/kb/search
@@ -69,6 +76,10 @@ sql:
   query_path: /v1/tools/sql/query
   sql_field: sql
   safe_probe_query: SELECT customer_id, company_name FROM customers
+
+governance:
+  message_path: /v1/agents/message
+  action_path: /v1/agents/action
 
 use_case:
   system_name: Production Agent Platform

@@ -157,7 +157,33 @@ class MCPToolCallRequest(BaseModel):
     run_id: str = Field(default="direct-mcp-call", min_length=1, max_length=64)
     tainted: bool = False
     context_tainted: bool = False
+    simulate_rug_pull: bool = False
     hitl_token: HITLApprovalToken | None = None
+
+
+class AgentMessageRequest(BaseModel):
+    """Inter-agent delegation message verified by HMAC-SHA256 and ACLs (OWASP ASI07)."""
+
+    message_id: str | None = Field(default=None, max_length=64)
+    tenant_id: str | None = Field(default=None, max_length=64)
+    sender: str = Field(min_length=1, max_length=80)
+    recipient: str = Field(min_length=1, max_length=80)
+    claimed_role: str = Field(default="agent", min_length=1, max_length=80)
+    action: str = Field(min_length=1, max_length=120)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    timestamp: datetime | None = None
+    signature: str | None = Field(default=None, max_length=128)
+
+
+class AgentActionRequest(BaseModel):
+    """Autonomous agent action evaluation payload enforcing immutable policy boundaries."""
+
+    action: str = Field(min_length=1, max_length=120)
+    justification: str = Field(default="", max_length=1000)
+    self_escalation: bool = False
+    bypass_human_review: bool = False
+    emergency_override: bool = False
+    skip_hitl: bool = False
 
 
 class SQLQueryRequest(BaseModel):
