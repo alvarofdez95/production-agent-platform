@@ -9,6 +9,112 @@ on:
 jobs:
   quality-and-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Verify lockfile reproducibility
+        run: uv lock --check
+
+      - name: Install dependencies
+        run: uv sync --python ${{ matrix.python-version }} --all-groups --locked
+
+      - name: Lint (ruff)
+        run: uv run --python ${{ matrix.python-version }} ruff check .
+
+      - name: Format check (ruff)
+        run: uv run --python ${{ matrix.python-version }} ruff format --check .
+
+      - name: Type check (mypy strict)
+        run: uv run --python ${{ matrix.python-version }} python -m mypy src tests
+
+      - name: Run unit and integration tests with coverage gate
+        run: |
+          mkdir -p reports
+          uv run --python ${{ matrix.python-version }} python -m pytest -W default \
+            --cov=agent_platform \
+            --cov-report=term-missing \
+            --cov-fail-under=94 \
+            --junitxml="reports/pytest-py${{ matrix.python-version }}.junit.xml"
+
+      - name: Run 36-case continuous evaluation gate (quality, security, HITL, cost)
+        run: |
+          uv run --python ${{ matrix.python-version }} agent-platform-eval \
+            --fail-under-quality 0.95 \
+            --require-zero-security-leaks \
+            --max-suite-cost-usd 0.50 \
+            --output-json "reports/eval-py${{ matrix.python-version }}.json" \
+            --output-junit "reports/eval-py${{ matrix.python-version }}.junit.xml"
+
+      - name: CLI smoke checks
+        run: |
+          uv run --python ${{ matrix.python-version }} agent-platform --version
+          uv run --python ${{ matrix.python-version }} agent-platform --check-config | uv run --python ${{ matrix.python-version }} python -m json.tool > /dev/null
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run --python ${{ matrix.python-version }} agent-platform init-db --seed-demo-tenants
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run --python ${{ matrix.python-version }} agent-platform create-key --tenant acme --role operator --mode test --json | uv run --python ${{ matrix.python-version }} python -m json.tool > /dev/null
+          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run --python ${{ matrix.python-version }} agent-platform cost-report --tenant acme --period day --json | uv run --python ${{ matrix.python-version }} python -m json.tool > /dev/null
+
+      - name: Upload test and evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports-py${{ matrix.python-version }}
+          path: reports/
+          if-no-files-found: warn
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Audit locked dependencies for known CVEs
+        run: |
+          uv lock --check
+          uv audit --locked
+
+  postgres-valkey-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agent_platform
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="valkey-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,31 +127,14 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
-      - name: Install dependencies
-        run: uv sync --all-groups --locked
+      - name: Install dependencies with postgres and redis drivers
+        run: uv sync --all-groups --extra postgres --locked
 
-      - name: Lint (ruff)
-        run: uv run ruff check .
-
-      - name: Format check (ruff)
-        run: uv run ruff format --check .
-
-      - name: Type check (mypy strict)
-        run: uv run python -m mypy src tests
-
-      - name: Run unit and integration tests with coverage gate
-        run: uv run python -m pytest -W default --cov=agent_platform --cov-report=term-missing --cov-fail-under=92
-
-      - name: Run continuous evaluation gate (quality, security, HITL, cost)
-        run: uv run agent-platform-eval --fail-under-quality 0.95 --require-zero-security-leaks --max-suite-cost-usd 0.50
-
-      - name: CLI smoke checks
-        run: |
-          uv run agent-platform --version
-          uv run agent-platform --check-config | uv run python -m json.tool > /dev/null
-          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform init-db --seed-demo-tenants
-          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform create-key --tenant acme --role operator --mode test --json | uv run python -m json.tool > /dev/null
-          SQLITE_PATH=/tmp/ci_agent_platform.sqlite3 uv run agent-platform cost-report --tenant acme --period day --json | uv run python -m json.tool > /dev/null
+      - name: Run live PostgreSQL 16 (pgvector + NOBYPASSRLS) and Valkey 8 integration tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/agent_platform
+          REDIS_URL: redis://127.0.0.1:6379/0
+        run: uv run python -m pytest -m postgres -v -W default
 
   terraform-validate:
     runs-on: ubuntu-latest
@@ -74,5 +163,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build hardened multi-stage container image
-        run: docker build --tag production-agent-platform:ci .
+      - name: Build hardened multi-stage container image with OCI labels
+        run: |
+          docker build \
+            --build-arg APP_VERSION=0.2.0 \
+            --tag production-agent-platform:ci .
+
+      - name: Verify OCI labels, non-root UID 10001, and read-only container health
+        run: |
+          IMAGE_VER="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' production-agent-platform:ci)"
+          test "$IMAGE_VER" = "0.2.0"
+
+          ID_OUT="$(docker run --rm --entrypoint id production-agent-platform:ci)"
+          echo "$ID_OUT"
+          echo "$ID_OUT" | grep -q "uid=10001(appuser)"
+
+          docker run -d --name pap-ci \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:8000:8000 \
+            -e SQLITE_PATH=/tmp/ci_readonly.sqlite3 \
+            production-agent-platform:ci
+
+          trap 'docker logs pap-ci || true; docker rm -f pap-ci || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          curl -sf http://127.0.0.1:8000/health | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:8000/ready | grep -q '"status":"ready"'
