@@ -27,14 +27,14 @@ flowchart TD
 * **Context:** Enterprise agent platforms often force developers either to provision paid cloud infrastructure before running their first test, or to maintain a separate toy prototype that diverges from production behavior.
 * **Decision:** Keep a single typed configuration surface (`PlatformSettings`) with two explicit operational modes driven by `ENVIRONMENT` (`local`, `staging`, `production`), `STORAGE_BACKEND` (`sqlite`, `postgres`), and `LLM_DEFAULT_PROVIDER` (`mock`, `bedrock`, `anthropic`, `openai`).
 * **Guardrails:** Outside `ENVIRONMENT=local`, startup fails fast if default development secrets (`local-dev-*`) are present, if signing keys are shorter than 32 bytes, or if CORS uses a wildcard (`*`).
-* **Consequence:** Every pull request executes full HTTP, SSE, HITL, security, and 24-case evaluation gates deterministically in under 5 seconds with zero API spend, while production deploys the exact same runtime against Aurora PostgreSQL 16, Valkey, and AWS Bedrock in `eu-west-1`.
+* **Consequence:** Every pull request executes full HTTP, SSE, HITL, security, and 36-case evaluation gates deterministically in under 6 seconds with zero API spend, while CI also validates real PostgreSQL 16 (`pgvector` + `NOBYPASSRLS`) and Valkey 8 containers, and production deploys the exact same runtime against Aurora PostgreSQL 16, Valkey, and AWS Bedrock in `eu-west-1`.
 
 ### ADR-02: Two-Layer Multi-Tenant Isolation (Application Scope + PostgreSQL RLS)
 
 * **Context:** Application-level `WHERE tenant_id = ?` filters are necessary but fragile: a single forgotten predicate in a new repository query, a reporting join, or an administrative script can leak data across tenants.
 * **Decision:** Enforce tenant boundaries at two independent layers:
   1. **Credential-derived identity:** Every `/v1/*` request derives `principal.tenant_id` exclusively from the verified API Key (stored only as a peppered HMAC-SHA256 digest) or HS256 JWT. Client-supplied `tenant_id` fields in query parameters or payloads are ignored or rejected.
-  2. **Database-enforced Row-Level Security (RLS):** All 10 multi-tenant PostgreSQL tables (`tenant_quotas`, `api_keys`, `documents`, `document_chunks`, `agent_runs`, `tool_approvals`, `cost_ledger`, `audit_events`, `customers`, `sales`) execute `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`. Every transaction binds `SELECT set_config('app.current_tenant_id', %s, true)` locally to that transaction before running SQL.
+  2. **Database-enforced Row-Level Security (RLS):** All 11 multi-tenant PostgreSQL tables (`tenant_quotas`, `api_keys`, `documents`, `document_chunks`, `agent_runs`, `tool_approvals`, `cost_ledger`, `audit_events`, `customers`, `sales`, `credit_notes`) execute `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`. Every transaction binds `SELECT set_config('app.current_tenant_id', %s, true)` locally to that transaction before running SQL. Runtime replicas authenticate using a dedicated `NOSUPERUSER NOBYPASSRLS` role with zero DDL privileges; `create_app()` detects pre-migrated schemas via `to_regclass('public.tenants')` and skips DDL automatically.
 * **Consequence:** Even if an application query omitted a tenant predicate, PostgreSQL refuses to return or modify rows belonging to another tenant. `SQLGuard` further rewrites read-only analytical queries via `sqlglot` AST manipulation to inject `<table_ref>.tenant_id = ?` before execution.
 
 ### ADR-03: Multi-Model Failover and Integer Micro-USD Accounting
@@ -79,3 +79,21 @@ Rather than hiding cloud costs behind optimistic serverless claims, `infra/terra
 | **Estimated Monthly Total (24/7 running)** | **~115 to 125 USD/mo** (or **under 5 USD** for a 24h demo destroyed afterwards) | **~385 to 535 USD/mo** | Protected by `aws_budgets_budget` alerts (25 USD dev / 250 USD prod) |
 
 > **FinOps operational tip:** For portfolio demonstrations or staging validation, keep `dev-cost-optimized.tfvars` deployed only during the demo window and run `terraform destroy` right after (`docs/AWS_DEPLOYMENT.md`). A full 4-hour live validation session on AWS costs well under 1 USD.
+
+### ADR-07: Distributed Multi-Replica Atomicity (Valkey Lua, DB-Backed HITL Claims, `pgvector` HNSW)
+
+* **Context:** Process-local rate limiters, in-memory HITL replay caches, and non-atomic Redis command sequences introduce race conditions when horizontal ECS Fargate replicas serve concurrent bursts.
+* **Decision:**
+  * Execute sliding-window rate limiting inside a single server-side Valkey/Redis Lua script (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `EXPIRE`) wired directly from `REDIS_URL`, surfacing `X-RateLimit-*` headers and `redis_ok` readiness checks on `GET /ready`.
+  * Guard HITL approval execution with a conditional SQL state transition (`ApprovalRepository.claim_pending_approval()` moving `pending` -> `processing` before tool execution), returning `409 Conflict` to concurrent replays and persisting financial `credit_notes` directly in an RLS-protected table.
+  * Reuse pooled PostgreSQL connections in `PostgresBackend`, store native `vector(256)` embeddings with `pgvector` HNSW cosine similarity (`<=>`), and run live `pgvector/pgvector:pg16` + `valkey/valkey:8-alpine` integration tests on every PR using a non-superuser `NOBYPASSRLS` role.
+* **Consequence:** Zero TOCTOU double-spend races under horizontal scaling, zero silent SQLite-vs-PostgreSQL schema drift, and continuous database-level verification of tenant isolation in CI.
+
+### ADR-08: Mutation-Resilient OWASP 15/15 Defense and Inter-Agent Cryptographic Governance
+
+* **Context:** Naive ASCII regex filters are bypassed by Unicode `Cf` zero-width characters, Cyrillic/Greek homoglyphs, NFKC fullwidth punctuation (`\uff1b`), and Unicode dash comment variants (`\u2014`). Multi-agent architectures also introduce inter-agent spoofing (`ASI07`) and deceptive urgency coercion (`ASI09`/`ASI10`).
+* **Decision:**
+  * Normalize untrusted inputs via Unicode NFKC, `Cf` stripping, and Cyrillic/Greek homoglyph folding (preserving Spanish accented letters) across `prompt_boundary.py`, `pii.py` (preserving exact original span offsets), `sql_guard.py` (rejecting `Cf` chars and Unicode dashes outside string literals), and `run_diagnostics` (`MCP05`, strict hostname regex with zero shell execution).
+  * Expose immutable `version` and SHA-256 `sha256` pins on `GET /v1/tools/mcp` and validate descriptors on every call to block post-approval rug pulls (`MCP04`).
+  * Enforce HMAC-SHA256 authentication, freshness windows, tenant checks, and pair-wise ACLs on `POST /v1/agents/message` (`AgentMessageBus`), and enforce an immutable capability manifest rejecting `self_escalation`, `bypass_human_review`, and deceptive urgency justifications on `POST /v1/agents/action` (`AgentActionGuard`).
+* **Consequence:** Verified 100/100 (Grade A, 15/15 PASS) under live bilingual mutation probing with `aesia-agent-auditor v0.2.0 --allow-destructive --mutations`.

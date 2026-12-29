@@ -20,7 +20,7 @@ RUN uv sync --locked --no-dev --no-editable \
 
 FROM python:3.12-slim AS runtime
 
-ARG APP_VERSION=0.1.0
+ARG APP_VERSION=0.2.0
 
 LABEL org.opencontainers.image.title="production-agent-platform" \
       org.opencontainers.image.description="Multi-tenant production AI agent control plane with PostgreSQL RLS, multi-model failover, micro-USD FinOps, and OWASP 15/15 guardrails." \
