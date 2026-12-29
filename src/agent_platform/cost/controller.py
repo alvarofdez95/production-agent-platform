@@ -244,6 +244,10 @@ class CostController:
     def pricing(self) -> PricingCatalog:
         return self._pricing
 
+    @property
+    def ledger(self) -> CostLedgerRepository:
+        return self._ledger
+
     def _effective_quota(self, tenant_id: str) -> TenantQuota:
         validated = validate_tenant_id(tenant_id)
         stored = self._tenants.get_quota(validated)

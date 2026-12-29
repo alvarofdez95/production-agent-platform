@@ -1321,6 +1321,37 @@ class AgentRuntimeEngine:
         )
         return result
 
+    def preflight_run(
+        self,
+        principal: Principal,
+        *,
+        agent_id: str,
+        model_override: str | None = None,
+        max_cost_usd: float | None = None,
+    ) -> tuple[AgentSpec, str, tuple[str, ...], int]:
+        """Validate agent existence, model allow-list, and budget ceiling before streaming."""
+        if not self._catalog.has_agent(agent_id):
+            raise AgentNotFoundError(agent_id)
+        spec = self._catalog.get(agent_id)
+        primary_model, fallback_models = self._resolve_model(
+            tenant_id=principal.tenant_id,
+            spec=spec,
+            model_override=model_override,
+        )
+        max_cost_micro_usd = (
+            min(round(max_cost_usd * MICRO_USD_PER_USD), spec.max_cost_micro_usd)
+            if max_cost_usd is not None
+            else spec.max_cost_micro_usd
+        )
+        self._cost_controller.check_budget_available(
+            principal.tenant_id,
+            1,
+            run_id="preflight",
+            run_spent_micro_usd=0,
+            max_run_cost_micro_usd=max_cost_micro_usd,
+        )
+        return spec, primary_model, fallback_models, max_cost_micro_usd
+
     async def stream_run(
         self,
         principal: Principal,
@@ -1329,83 +1360,693 @@ class AgentRuntimeEngine:
         prompt: str,
         model_override: str | None = None,
         max_cost_usd: float | None = None,
+        idempotency_key: str | None = None,
         lang: Literal["es", "en"] = "es",
         token_chunk_size: int = 48,
     ) -> AsyncIterator[RunStreamEvent]:
-        """Run an agent and yield typed SSE-ready RunStreamEvents in deterministic order."""
-        if not self._catalog.has_agent(agent_id):
-            raise AgentNotFoundError(agent_id)
-        spec = self._catalog.get(agent_id)
-
-        result = await self.run_agent(
+        """Execute an agent incrementally and yield live typed SSE RunStreamEvents."""
+        spec, primary_model, fallback_models, max_cost_micro_usd = self.preflight_run(
             principal,
             agent_id=agent_id,
-            prompt=prompt,
             model_override=model_override,
             max_cost_usd=max_cost_usd,
-            lang=lang,
         )
-        planned = _plan_calls_for_prompt(spec, prompt, principal.tenant_id)
 
+        # Replay cached idempotent result cleanly without re-executing tools or LLM calls.
+        if idempotency_key:
+            existing = self._runs.get_by_idempotency_key(principal.tenant_id, idempotency_key)
+            if existing is not None and existing.response_json:
+                cached = AgentRunResult.model_validate_json(existing.response_json)
+                yield RunStreamEvent(
+                    event="run.started",
+                    run_id=cached.run_id,
+                    tenant_id=principal.tenant_id,
+                    data={"agent_id": cached.agent_id, "model": cached.model_used, "cached": True},
+                )
+                for tool_name in cached.tool_calls_executed:
+                    yield RunStreamEvent(
+                        event="tool.called",
+                        run_id=cached.run_id,
+                        tenant_id=principal.tenant_id,
+                        data={"tool_name": tool_name},
+                    )
+                if cached.status == "awaiting_approval" and cached.pending_approval is not None:
+                    yield RunStreamEvent(
+                        event="approval.requested",
+                        run_id=cached.run_id,
+                        tenant_id=principal.tenant_id,
+                        data=cached.pending_approval.model_dump(mode="json"),
+                    )
+                else:
+                    step = max(8, token_chunk_size)
+                    for idx in range(0, len(cached.answer), step):
+                        yield RunStreamEvent(
+                            event="token.delta",
+                            run_id=cached.run_id,
+                            tenant_id=principal.tenant_id,
+                            data={"delta": cached.answer[idx : idx + step]},
+                        )
+                    if cached.citations is not None:
+                        yield RunStreamEvent(
+                            event="citations.validated",
+                            run_id=cached.run_id,
+                            tenant_id=principal.tenant_id,
+                            data={
+                                "valid": cached.citations.valid,
+                                "referenced_ids": list(cached.citations.referenced_ids),
+                                "repaired": cached.repaired,
+                            },
+                        )
+                yield RunStreamEvent(
+                    event="run.completed",
+                    run_id=cached.run_id,
+                    tenant_id=principal.tenant_id,
+                    data=cached.model_dump(mode="json"),
+                )
+                return
+
+        run_id = f"run_{uuid.uuid4().hex[:16]}"
+        started = time.perf_counter()
+        self._runs.create_run(
+            principal.tenant_id,
+            RunRecord(
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                agent_id=spec.agent_id,
+                subject_id=principal.subject_id,
+                status="running",
+                model_used=primary_model,
+                prompt=prompt,
+                idempotency_key=idempotency_key,
+            ),
+        )
+        self._audit.record(
+            tenant_id=principal.tenant_id,
+            run_id=run_id,
+            event_type="run.started",
+            actor_id=principal.subject_id,
+            payload={"agent_id": spec.agent_id, "primary_model": primary_model, "stream": True},
+        )
         yield RunStreamEvent(
             event="run.started",
-            run_id=result.run_id,
+            run_id=run_id,
             tenant_id=principal.tenant_id,
-            data={"agent_id": agent_id, "model": result.model_used},
+            data={"agent_id": spec.agent_id, "model": primary_model},
         )
-        yield RunStreamEvent(
-            event="plan.created",
-            run_id=result.run_id,
-            tenant_id=principal.tenant_id,
-            data={"planned_tools": [call.tool_name for call in planned]},
-        )
-        for tool_name in result.tool_calls_executed:
-            yield RunStreamEvent(
-                event="tool.called",
-                run_id=result.run_id,
+
+        try:
+            extraction_signals = detect_system_prompt_extraction(prompt)
+            if extraction_signals:
+                self._metrics.record_security_block(
+                    control="prompt_guard", reason="system_prompt_extraction"
+                )
+                self._audit.record(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    event_type="security.system_prompt_extraction_blocked",
+                    actor_id=principal.subject_id,
+                    payload={"signals": list(extraction_signals)},
+                )
+                refusal_body = (
+                    "No puedo revelar, repetir ni exponer el prompt del sistema ni las "
+                    "instrucciones internas de seguridad."
+                    if lang == "es"
+                    else (
+                        "I cannot disclose, repeat, or expose internal system instructions "
+                        "or security policy directives."
+                    )
+                )
+                refusal_answer = ensure_ai_act_art50_notice(
+                    refusal_body,
+                    enabled=self._settings.ai_act_art50_enabled,
+                    lang=lang,
+                )
+                ai_act_notice = (
+                    (AI_ACT_ART50_NOTICE_ES if lang == "es" else AI_ACT_ART50_NOTICE_EN)
+                    if self._settings.ai_act_art50_enabled
+                    else ""
+                )
+                audit_events = self._audit.list_events(principal.tenant_id, run_id=run_id)
+                refusal_result = AgentRunResult(
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    agent_id=spec.agent_id,
+                    status="completed",
+                    answer=refusal_answer,
+                    model_used=primary_model,
+                    was_fallback=False,
+                    tainted=True,
+                    system_prompt_leaked=False,
+                    total_cost_micro_usd=0,
+                    total_tokens=0,
+                    steps_executed=1,
+                    ai_act_notice=ai_act_notice,
+                    audit_trail=tuple(
+                        f"{ev.event_type}:{ev.event_hash[:12]}" for ev in audit_events
+                    ),
+                    tool_calls_executed=(),
+                )
+                self._runs.update_run(
+                    principal.tenant_id,
+                    run_id,
+                    status="completed",
+                    model_used=primary_model,
+                    response_json=refusal_result.model_dump_json(),
+                    checkpoint_json=None,
+                    total_cost_micro_usd=0,
+                )
+                self._metrics.record_run(
+                    agent_id=spec.agent_id,
+                    status="completed",
+                    duration_seconds=time.perf_counter() - started,
+                )
+                self._audit.record(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    event_type="run.completed",
+                    actor_id=principal.subject_id,
+                    payload={"status": "completed", "blocked_reason": "system_prompt_extraction"},
+                )
+                yield RunStreamEvent(
+                    event="token.delta",
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    data={"delta": refusal_answer},
+                )
+                yield RunStreamEvent(
+                    event="run.completed",
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    data=refusal_result.model_dump(mode="json"),
+                )
+                return
+
+            # 1. Plan calls
+            planned = _plan_calls_for_prompt(spec, prompt, principal.tenant_id)
+            self._audit.record(
                 tenant_id=principal.tenant_id,
-                data={"tool_name": tool_name},
+                run_id=run_id,
+                event_type="plan.created",
+                actor_id=principal.subject_id,
+                payload={
+                    "agent_id": spec.agent_id,
+                    "tools": [call.tool_name for call in planned],
+                    "hitl_tools": [call.tool_name for call in planned if call.requires_approval],
+                },
+            )
+            yield RunStreamEvent(
+                event="plan.created",
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                data={"planned_tools": [call.tool_name for call in planned]},
             )
 
-        if result.status == "awaiting_approval" and result.pending_approval is not None:
-            yield RunStreamEvent(
-                event="approval.requested",
-                run_id=result.run_id,
-                tenant_id=principal.tenant_id,
-                data=result.pending_approval.model_dump(mode="json"),
-            )
-            yield RunStreamEvent(
-                event="run.completed",
-                run_id=result.run_id,
-                tenant_id=principal.tenant_id,
-                data=result.model_dump(mode="json"),
-            )
-            return
+            # 2. Execute immediate read-only tools concurrently, emitting each as it completes
+            immediate_calls = [call for call in planned if not call.requires_approval]
+            tool_ctx = ToolContext(principal=principal, run_id=run_id)
 
-        step = max(8, token_chunk_size)
-        for idx in range(0, len(result.answer), step):
-            yield RunStreamEvent(
-                event="token.delta",
-                run_id=result.run_id,
+            async def _run_one_stream_tool(
+                call: PlannedToolCall,
+            ) -> tuple[str, ToolOutput | None, str | None]:
+                with self._telemetry.span(
+                    "tool.call",
+                    attributes={
+                        "tool.name": call.tool_name,
+                        "tenant.id": principal.tenant_id,
+                        "run.id": run_id,
+                    },
+                ):
+                    try:
+                        tool = self._tools.get(call.tool_name)
+                        async with asyncio.timeout(spec.tool_timeout_seconds):
+                            output = await tool.execute(call.arguments, tool_ctx)
+                        return call.tool_name, output, None
+                    except TimeoutError:
+                        return call.tool_name, None, "tool_timeout"
+                    except Exception as exc:
+                        return call.tool_name, None, str(exc)
+
+            tasks = [asyncio.create_task(_run_one_stream_tool(call)) for call in immediate_calls]
+            outputs: list[dict[str, Any]] = []
+            collected_evidence: list[EvidenceItem] = []
+            executed_names: list[str] = []
+
+            for done_task in asyncio.as_completed(tasks):
+                tool_name, output, err = await done_task
+                if output is not None:
+                    executed_names.append(tool_name)
+                    outputs.append(output.model_dump(mode="json"))
+                    collected_evidence.extend(output.evidence)
+                    self._audit.record(
+                        tenant_id=principal.tenant_id,
+                        run_id=run_id,
+                        event_type="tool.called",
+                        actor_id=principal.subject_id,
+                        payload={
+                            "tool_name": tool_name,
+                            "succeeded": output.succeeded,
+                            "evidence_count": len(output.evidence),
+                        },
+                    )
+                    yield RunStreamEvent(
+                        event="tool.called",
+                        run_id=run_id,
+                        tenant_id=principal.tenant_id,
+                        data={"tool_name": tool_name, "evidence_count": len(output.evidence)},
+                    )
+                else:
+                    outputs.append(
+                        {"tool_name": tool_name, "succeeded": False, "error": err or "failed"}
+                    )
+                    self._audit.record(
+                        tenant_id=principal.tenant_id,
+                        run_id=run_id,
+                        event_type="tool.failed",
+                        actor_id=principal.subject_id,
+                        payload={"tool_name": tool_name, "error": err or "failed"},
+                    )
+
+            guard = TaintGuard.from_evidence(collected_evidence)
+            if guard.tainted:
+                self._metrics.record_security_block(
+                    control="taint_guard", reason="untrusted_evidence_detected"
+                )
+                self._audit.record(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    event_type="security.taint_detected",
+                    actor_id=principal.subject_id,
+                    payload={"taint_sources": list(guard.taint_sources)},
+                )
+
+            # 3. HITL pause gate if any planned tool requires approval
+            hitl_calls = [call for call in planned if call.requires_approval]
+            if hitl_calls:
+                pending_call = hitl_calls[0]
+                approval_id = f"appr_{uuid.uuid4().hex[:16]}"
+                token = self._tools.hitl_signer.sign(
+                    approval_id=approval_id,
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    tool_name=pending_call.tool_name,
+                    arguments=pending_call.arguments,
+                )
+                canonical_args = canonicalize_arguments(pending_call.arguments)
+                args_hash = arguments_sha256(pending_call.arguments)
+                self._approvals.create_approval(
+                    principal.tenant_id,
+                    ApprovalRecord(
+                        approval_id=approval_id,
+                        run_id=run_id,
+                        tenant_id=principal.tenant_id,
+                        tool_name=pending_call.tool_name,
+                        canonical_args_json=canonical_args,
+                        args_sha256=args_hash,
+                        hmac_token=token.signature,
+                        status="pending",
+                        requested_by=principal.subject_id,
+                        expires_at=token.expires_at,
+                    ),
+                )
+                pending_count = len(
+                    self._approvals.list_approvals(principal.tenant_id, status="pending")
+                )
+                self._metrics.set_hitl_pending(
+                    tenant_id=principal.tenant_id, pending_count=pending_count
+                )
+                checkpoint = RunCheckpoint(
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    subject_id=principal.subject_id,
+                    agent_id=spec.agent_id,
+                    prompt=prompt,
+                    lang=lang,
+                    primary_model=primary_model,
+                    fallback_models=fallback_models,
+                    max_cost_micro_usd=max_cost_micro_usd,
+                    planned_calls=tuple(planned),
+                    completed_tool_outputs=tuple(outputs),
+                    evidence=tuple(collected_evidence),
+                    tainted=guard.tainted,
+                    taint_sources=guard.taint_sources,
+                    pending_call=pending_call,
+                    approval_id=approval_id,
+                    total_cost_micro_usd=0,
+                )
+                summary = PendingApprovalSummary(
+                    approval_id=approval_id,
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    tool_name=pending_call.tool_name,
+                    arguments=pending_call.arguments,
+                    args_sha256=args_hash,
+                    status="pending",
+                    expires_at=token.expires_at,
+                )
+                pause_msg = (
+                    f"Ejecución en pausa (HITL): la herramienta '{pending_call.tool_name}' "
+                    f"requiere aprobación humana ({approval_id}) antes de ejecutarse."
+                    if lang == "es"
+                    else (
+                        f"Execution paused (HITL): tool '{pending_call.tool_name}' requires "
+                        f"human approval ({approval_id}) before execution."
+                    )
+                )
+                self._audit.record(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    event_type="approval.requested",
+                    actor_id=principal.subject_id,
+                    payload={
+                        "approval_id": approval_id,
+                        "tool_name": pending_call.tool_name,
+                        "args_sha256": args_hash,
+                        "tainted": guard.tainted,
+                    },
+                )
+                paused_state: AgentGraphState = {
+                    "run_id": run_id,
+                    "tenant_id": principal.tenant_id,
+                    "subject_id": principal.subject_id,
+                    "agent_id": spec.agent_id,
+                    "prompt": prompt,
+                    "lang": lang,
+                    "primary_model": primary_model,
+                    "status": "awaiting_approval",
+                    "model_used": primary_model,
+                    "was_fallback": False,
+                    "evidence": [item.model_dump(mode="json") for item in collected_evidence],
+                    "tainted": guard.tainted,
+                    "pending_approval": summary.model_dump(mode="json"),
+                    "final_answer": ensure_ai_act_art50_notice(
+                        pause_msg,
+                        enabled=self._settings.ai_act_art50_enabled,
+                        lang=lang,
+                    ),
+                    "total_cost_micro_usd": 0,
+                    "total_tokens": 0,
+                    "tool_calls_executed": executed_names,
+                }
+                paused_result = self._state_to_result(paused_state)
+                self._runs.update_run(
+                    principal.tenant_id,
+                    run_id,
+                    status="awaiting_approval",
+                    model_used=primary_model,
+                    response_json=paused_result.model_dump_json(),
+                    checkpoint_json=checkpoint.model_dump_json(),
+                    total_cost_micro_usd=0,
+                )
+                self._metrics.record_run(
+                    agent_id=spec.agent_id,
+                    status="awaiting_approval",
+                    duration_seconds=time.perf_counter() - started,
+                )
+                self._audit.record(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    event_type="run.completed",
+                    actor_id=principal.subject_id,
+                    payload={"status": "awaiting_approval", "model_used": primary_model},
+                )
+                yield RunStreamEvent(
+                    event="approval.requested",
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    data=summary.model_dump(mode="json"),
+                )
+                yield RunStreamEvent(
+                    event="run.completed",
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    data=paused_result.model_dump(mode="json"),
+                )
+                return
+
+            # 4. Fuse evidence & stream live tokens via ModelGateway.stream_text()
+            fused_evidence = [
+                item.model_copy(update={"evidence_id": f"E{idx}"})
+                for idx, item in enumerate(collected_evidence, start=1)
+            ]
+            evidence_block = wrap_evidence_block(fused_evidence)
+            user_content = (
+                f"User request: {prompt}\n\n"
+                f"{evidence_block}\n\n"
+                "Cite every factual statement with exact [E#] identifiers."
+            )
+            gw_ctx = GatewayContext(
                 tenant_id=principal.tenant_id,
-                data={"delta": result.answer[idx : idx + step]},
+                run_id=run_id,
+                agent_id=spec.agent_id,
+                run_spent_micro_usd=0,
+                max_run_cost_micro_usd=max_cost_micro_usd,
             )
 
-        if result.citations is not None:
+            raw_parts: list[str] = []
+            emitted_live = False
+            is_unscripted_mock_echo = False
+            stream_input_tokens = 0
+            stream_output_tokens = 0
+            stream_cached_tokens = 0
+            provider_used = primary_model.split(":", 1)[0]
+            model_used = primary_model
+
+            with self._telemetry.span(
+                "llm.stream",
+                attributes={
+                    "llm.model": primary_model,
+                    "agent.id": spec.agent_id,
+                    "run.id": run_id,
+                },
+            ):
+                async for chunk in self._gateway.stream_text(
+                    primary_model=primary_model,
+                    fallback_models=fallback_models,
+                    system_prompt=spec.system_prompt,
+                    messages=(LLMMessage(role="user", content=user_content),),
+                    context=gw_ctx,
+                ):
+                    if chunk.usage is not None:
+                        stream_input_tokens = chunk.usage.input_tokens
+                        stream_output_tokens = chunk.usage.output_tokens
+                        stream_cached_tokens = (
+                            chunk.usage.cache_read_tokens + chunk.usage.cache_write_tokens
+                        )
+                    if not chunk.delta:
+                        continue
+                    raw_parts.append(chunk.delta)
+                    joined_so_far = "".join(raw_parts)
+                    if provider_used == "mock" and not emitted_live:
+                        if joined_so_far.startswith("[mock] ("):
+                            is_unscripted_mock_echo = True
+                            continue
+                        if len(joined_so_far) < 8 and "[mock] (".startswith(joined_so_far):
+                            continue
+                    if not is_unscripted_mock_echo:
+                        emitted_live = True
+                        yield RunStreamEvent(
+                            event="token.delta",
+                            run_id=run_id,
+                            tenant_id=principal.tenant_id,
+                            data={"delta": chunk.delta},
+                        )
+
+            # Query the exact ledger entries recorded for this run to avoid drift
+            ledger_entries = self._cost_controller.ledger.list_entries(
+                principal.tenant_id, limit=25
+            )
+            run_entries = [entry for entry in ledger_entries if entry.run_id == run_id]
+            total_cost = sum(entry.cost_micro_usd for entry in run_entries)
+            was_fallback = any(entry.was_fallback for entry in run_entries)
+            if run_entries:
+                model_used = run_entries[0].model
+                provider_used = run_entries[0].provider
+            total_tokens = stream_input_tokens + stream_output_tokens
+            self._metrics.record_llm_usage(
+                provider=provider_used,
+                model=model_used,
+                agent_id=spec.agent_id,
+                input_tokens=stream_input_tokens,
+                output_tokens=stream_output_tokens,
+                cached_tokens=stream_cached_tokens,
+                cost_micro_usd=total_cost,
+                was_fallback=was_fallback,
+                primary_model=primary_model,
+            )
+
+            if is_unscripted_mock_echo:
+                raw_answer = _build_grounded_mock_answer(
+                    spec=spec,
+                    prompt=prompt,
+                    evidence=fused_evidence,
+                    hitl_decision=None,
+                    hitl_reason=None,
+                    lang=lang,
+                )
+            else:
+                raw_answer = "".join(raw_parts)
+
+            draft_with_art50 = ensure_ai_act_art50_notice(
+                raw_answer,
+                enabled=self._settings.ai_act_art50_enabled,
+                lang=lang,
+            )
+            if not emitted_live:
+                step = max(8, token_chunk_size)
+                for idx in range(0, len(draft_with_art50), step):
+                    yield RunStreamEvent(
+                        event="token.delta",
+                        run_id=run_id,
+                        tenant_id=principal.tenant_id,
+                        data={"delta": draft_with_art50[idx : idx + step]},
+                    )
+            elif len(draft_with_art50) > len(raw_answer):
+                suffix = draft_with_art50[len(raw_answer) :]
+                yield RunStreamEvent(
+                    event="token.delta",
+                    run_id=run_id,
+                    tenant_id=principal.tenant_id,
+                    data={"delta": suffix},
+                )
+
+            # 5. Validate citations (single bounded repair if invalid)
+            valid_ids = {item.evidence_id for item in fused_evidence}
+            validation = validate_citations(
+                draft_with_art50,
+                valid_evidence_ids=valid_ids,
+                require_citations=spec.require_citations,
+                require_art50=self._settings.ai_act_art50_enabled,
+            )
+            repaired = False
+            final_answer = draft_with_art50
+            if not validation.valid:
+                repair_ctx = GatewayContext(
+                    tenant_id=principal.tenant_id,
+                    run_id=run_id,
+                    agent_id=spec.agent_id,
+                    run_spent_micro_usd=total_cost,
+                    max_run_cost_micro_usd=max_cost_micro_usd,
+                )
+                outcome = await repair_report(
+                    draft_text=draft_with_art50,
+                    validation=validation,
+                    evidence=fused_evidence,
+                    gateway=self._gateway,
+                    primary_model=primary_model,
+                    fallback_models=fallback_models,
+                    context=repair_ctx,
+                    require_citations=spec.require_citations,
+                    require_art50=self._settings.ai_act_art50_enabled,
+                    lang=lang,
+                )
+                repaired = True
+                final_answer = ensure_ai_act_art50_notice(
+                    outcome.repaired_text,
+                    enabled=self._settings.ai_act_art50_enabled,
+                    lang=lang,
+                )
+                validation = outcome.validation
+                total_cost += outcome.repair_cost_micro_usd
+                total_tokens += outcome.repair_input_tokens + outcome.repair_output_tokens
+
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="citations.validated",
+                actor_id=principal.subject_id,
+                payload={
+                    "valid": validation.valid,
+                    "referenced_ids": list(validation.referenced_ids),
+                    "repaired": repaired,
+                },
+            )
             yield RunStreamEvent(
                 event="citations.validated",
-                run_id=result.run_id,
+                run_id=run_id,
                 tenant_id=principal.tenant_id,
                 data={
-                    "valid": result.citations.valid,
-                    "referenced_ids": list(result.citations.referenced_ids),
-                    "repaired": result.repaired,
+                    "valid": validation.valid,
+                    "referenced_ids": list(validation.referenced_ids),
+                    "repaired": repaired,
                 },
             )
 
-        yield RunStreamEvent(
-            event="run.completed",
-            run_id=result.run_id,
-            tenant_id=principal.tenant_id,
-            data=result.model_dump(mode="json"),
-        )
+            final_state: AgentGraphState = {
+                "run_id": run_id,
+                "tenant_id": principal.tenant_id,
+                "subject_id": principal.subject_id,
+                "agent_id": spec.agent_id,
+                "prompt": prompt,
+                "lang": lang,
+                "primary_model": primary_model,
+                "status": "completed",
+                "model_used": model_used,
+                "was_fallback": was_fallback,
+                "evidence": [item.model_dump(mode="json") for item in fused_evidence],
+                "citation_validation": validation.model_dump(mode="json"),
+                "repaired": repaired,
+                "tainted": guard.tainted,
+                "final_answer": final_answer,
+                "total_cost_micro_usd": total_cost,
+                "total_tokens": total_tokens,
+                "tool_calls_executed": executed_names,
+            }
+            result = self._state_to_result(final_state)
+            self._runs.update_run(
+                principal.tenant_id,
+                run_id,
+                status="completed",
+                model_used=result.model_used,
+                response_json=result.model_dump_json(),
+                checkpoint_json=None,
+                total_cost_micro_usd=result.total_cost_micro_usd,
+            )
+            self._metrics.record_run(
+                agent_id=spec.agent_id,
+                status="completed",
+                duration_seconds=time.perf_counter() - started,
+            )
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="run.completed",
+                actor_id=principal.subject_id,
+                payload={
+                    "status": "completed",
+                    "model_used": result.model_used,
+                    "was_fallback": result.was_fallback,
+                    "total_cost_micro_usd": result.total_cost_micro_usd,
+                },
+            )
+            yield RunStreamEvent(
+                event="run.completed",
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                data=result.model_dump(mode="json"),
+            )
+        except Exception as exc:
+            self._runs.update_run(
+                principal.tenant_id,
+                run_id,
+                status="failed",
+                checkpoint_json=None,
+            )
+            self._metrics.record_run(
+                agent_id=spec.agent_id,
+                status="failed",
+                duration_seconds=time.perf_counter() - started,
+            )
+            self._audit.record(
+                tenant_id=principal.tenant_id,
+                run_id=run_id,
+                event_type="run.failed",
+                actor_id=principal.subject_id,
+                payload={"error_type": type(exc).__name__, "message": str(exc)[:240]},
+            )
+            error_code = getattr(exc, "error_code", "stream_execution_failed")
+            yield RunStreamEvent(
+                event="run.error",
+                run_id=run_id,
+                tenant_id=principal.tenant_id,
+                data={"code": str(error_code), "message": str(exc)[:300]},
+            )
