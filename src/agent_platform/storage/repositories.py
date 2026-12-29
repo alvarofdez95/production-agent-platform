@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -29,8 +29,18 @@ def _from_iso(value: str | datetime | None) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    parsed = datetime.fromisoformat(value)
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _as_json_text(value: Any) -> str | None:
+    """Normalize SQLite TEXT JSON or PostgreSQL JSONB dict/list back to canonical JSON text."""
+    if value is None:
+        return None
+    if isinstance(value, str):
         return value
-    return datetime.fromisoformat(value)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _require_dt(value: str | datetime | None) -> datetime:
@@ -137,6 +147,27 @@ class AuditEventRecord(BaseModel):
         return validate_tenant_id(value)
 
 
+class CreditNoteRecord(BaseModel):
+    """Persisted HITL-authorized customer credit note protected by tenant RLS."""
+
+    model_config = ConfigDict(frozen=True)
+
+    credit_note_id: str = Field(min_length=1, max_length=64)
+    tenant_id: str
+    customer_id: str = Field(min_length=1, max_length=64)
+    company_name: str = Field(min_length=1, max_length=200)
+    amount_eur: float = Field(gt=0.0)
+    reason: str = Field(min_length=1, max_length=500)
+    approved_by_token: str | None = None
+    status: str = Field(default="issued", min_length=1, max_length=32)
+    created_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant(cls, value: str) -> str:
+        return validate_tenant_id(value)
+
+
 class TenantRepository:
     """Persistence for tenant registry and per-tenant budget/rate quotas."""
 
@@ -160,7 +191,7 @@ class TenantRepository:
                     tenant.tenant_id,
                     tenant.name,
                     tenant.budget_tier,
-                    1 if tenant.active else 0,
+                    bool(tenant.active),
                     tenant.created_at.isoformat(),
                 ),
             )
@@ -374,10 +405,8 @@ class RunRepository:
             status=str(row["status"]),
             model_used=str(row["model_used"]),
             prompt=str(row["prompt"]),
-            response_json=str(row["response_json"]) if row["response_json"] is not None else None,
-            checkpoint_json=(
-                str(row["checkpoint_json"]) if row["checkpoint_json"] is not None else None
-            ),
+            response_json=_as_json_text(row["response_json"]),
+            checkpoint_json=_as_json_text(row["checkpoint_json"]),
             idempotency_key=(
                 str(row["idempotency_key"]) if row["idempotency_key"] is not None else None
             ),
@@ -507,10 +536,7 @@ class ApprovalRepository:
 
     @staticmethod
     def _row_to_record(row: dict[str, Any]) -> ApprovalRecord:
-        raw_args = row["canonical_args_json"]
-        canonical_args = (
-            raw_args if isinstance(raw_args, str) else json.dumps(raw_args, sort_keys=True)
-        )
+        canonical_args = _as_json_text(row["canonical_args_json"]) or "{}"
         return ApprovalRecord(
             approval_id=str(row["approval_id"]),
             run_id=str(row["run_id"]),
@@ -658,7 +684,7 @@ class CostLedgerRepository:
                     entry.cached_tokens,
                     entry.cost_micro_usd,
                     entry.latency_ms,
-                    1 if entry.was_fallback else 0,
+                    bool(entry.was_fallback),
                     entry.created_at.isoformat(),
                 ),
             )
@@ -796,7 +822,7 @@ class AuditEventRepository:
                 run_id=str(row["run_id"]) if row["run_id"] is not None else None,
                 event_type=str(row["event_type"]),
                 actor_id=str(row["actor_id"]),
-                payload_json=str(row["payload_json"]),
+                payload_json=_as_json_text(row["payload_json"]) or "{}",
                 prev_event_hash=str(row["prev_event_hash"]),
                 event_hash=str(row["event_hash"]),
                 created_at=_require_dt(row["created_at"]),
@@ -811,12 +837,74 @@ class AuditEventRepository:
                 SELECT event_hash
                 FROM audit_events
                 WHERE tenant_id = ?
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY created_at DESC, event_id DESC
                 LIMIT 1
                 """,
                 (session.tenant_id,),
             )
         return str(row["event_hash"]) if row is not None else None
+
+
+class CreditNoteRepository:
+    """Tenant-scoped persistence for HITL-approved customer credit notes."""
+
+    def __init__(self, backend: DatabaseBackend) -> None:
+        self._backend = backend
+
+    def create_credit_note(self, tenant_id: str, record: CreditNoteRecord) -> CreditNoteRecord:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            if record.tenant_id != session.tenant_id:
+                raise ValueError("CreditNoteRecord tenant_id does not match active tenant session")
+            session.execute(
+                """
+                INSERT INTO credit_notes (
+                    credit_note_id, tenant_id, customer_id, company_name,
+                    amount_eur, reason, approved_by_token, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.credit_note_id,
+                    session.tenant_id,
+                    record.customer_id,
+                    record.company_name,
+                    round(record.amount_eur, 2),
+                    record.reason,
+                    record.approved_by_token,
+                    record.status,
+                    record.created_at.isoformat(),
+                ),
+            )
+        return record
+
+    def list_credit_notes(self, tenant_id: str, *, limit: int = 100) -> list[CreditNoteRecord]:
+        with self._backend.tenant_scoped_session(tenant_id) as session:
+            rows = session.fetchall(
+                """
+                SELECT credit_note_id, tenant_id, customer_id, company_name,
+                       amount_eur, reason, approved_by_token, status, created_at
+                FROM credit_notes
+                WHERE tenant_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (session.tenant_id, limit),
+            )
+        return [
+            CreditNoteRecord(
+                credit_note_id=str(row["credit_note_id"]),
+                tenant_id=str(row["tenant_id"]),
+                customer_id=str(row["customer_id"]),
+                company_name=str(row["company_name"]),
+                amount_eur=float(row["amount_eur"]),
+                reason=str(row["reason"]),
+                approved_by_token=(
+                    str(row["approved_by_token"]) if row["approved_by_token"] is not None else None
+                ),
+                status=str(row["status"]),
+                created_at=_require_dt(row["created_at"]),
+            )
+            for row in rows
+        ]
 
 
 class StorageAuthStore:

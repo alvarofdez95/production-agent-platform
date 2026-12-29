@@ -7,7 +7,7 @@ import json
 import re
 import threading
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -88,6 +88,7 @@ class AuditLogger:
         self._repo = repository
         self._enabled = enabled
         self._lock = threading.Lock()
+        self._last_timestamp: dict[str, datetime] = {}
 
     @property
     def enabled(self) -> bool:
@@ -105,13 +106,19 @@ class AuditLogger:
     ) -> AuditEventRecord:
         """Redact sensitive fields, chain against the previous SHA-256 hash, and persist."""
         validated_tenant = validate_tenant_id(tenant_id)
-        created_at = now or utc_now()
+        created_at = (now or utc_now()).astimezone(UTC)
         sanitized = redact_secrets_in_value(payload)
         payload_json = json.dumps(
             sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
 
         with self._lock:
+            created_at = (now or utc_now()).astimezone(UTC)
+            if now is None:
+                prev_ts = self._last_timestamp.get(validated_tenant)
+                if prev_ts is not None and created_at <= prev_ts:
+                    created_at = prev_ts + timedelta(microseconds=1)
+                self._last_timestamp[validated_tenant] = created_at
             prev_hash = (
                 self._repo.get_latest_hash(validated_tenant) if self._enabled else None
             ) or GENESIS_HASH
@@ -164,7 +171,7 @@ class AuditLogger:
                 event_type=event.event_type,
                 actor_id=event.actor_id,
                 payload_json=event.payload_json,
-                created_at_iso=event.created_at.isoformat(),
+                created_at_iso=event.created_at.astimezone(UTC).isoformat(),
             )
             if recomputed != event.event_hash:
                 return AuditChainVerification(

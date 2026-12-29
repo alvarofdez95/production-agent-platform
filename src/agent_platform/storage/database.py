@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import queue
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agent_platform.auth.models import validate_tenant_id
 from agent_platform.config import PlatformSettings
@@ -39,13 +40,24 @@ class _DBConnectionProtocol(Protocol):
 class PlatformSession:
     """Database transaction wrapper for platform-wide queries (tenants and auth lookup)."""
 
-    def __init__(self, connection: _DBConnectionProtocol, *, placeholder: str = "?") -> None:
+    def __init__(
+        self,
+        connection: _DBConnectionProtocol,
+        *,
+        placeholder: str = "?",
+        dialect: Literal["sqlite", "postgres"] = "sqlite",
+    ) -> None:
         self._conn = connection
         self._placeholder = placeholder
+        self._dialect: Literal["sqlite", "postgres"] = dialect
 
     @property
     def placeholder(self) -> str:
         return self._placeholder
+
+    @property
+    def dialect(self) -> Literal["sqlite", "postgres"]:
+        return self._dialect
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> _RowCursorProtocol:
         translated = self._translate(sql)
@@ -74,8 +86,9 @@ class TenantScopedSession(PlatformSession):
         *,
         tenant_id: str,
         placeholder: str = "?",
+        dialect: Literal["sqlite", "postgres"] = "sqlite",
     ) -> None:
-        super().__init__(connection, placeholder=placeholder)
+        super().__init__(connection, placeholder=placeholder, dialect=dialect)
         self._tenant_id = validate_tenant_id(tenant_id)
 
     @property
@@ -85,6 +98,9 @@ class TenantScopedSession(PlatformSession):
 
 class DatabaseBackend(Protocol):
     """Common storage backend contract implemented by SQLite and PostgreSQL backends."""
+
+    @property
+    def dialect(self) -> Literal["sqlite", "postgres"]: ...
 
     def initialize(self) -> None: ...
 
@@ -116,6 +132,10 @@ class SQLiteBackend:
         self._conn.execute("PRAGMA foreign_keys = ON;")
         if not self._is_memory:
             self._conn.execute("PRAGMA journal_mode = WAL;")
+
+    @property
+    def dialect(self) -> Literal["sqlite", "postgres"]:
+        return "sqlite"
 
     def initialize(self) -> None:
         """Apply all idempotent SQLite tables and indexes."""
@@ -163,7 +183,7 @@ class SQLiteBackend:
 
 
 class PostgresBackend:
-    """PostgreSQL 16 + pgvector backend enforcing session-local Row-Level Security."""
+    """PostgreSQL 16 + pgvector backend enforcing session-local Row-Level Security with pooling."""
 
     def __init__(
         self,
@@ -171,12 +191,23 @@ class PostgresBackend:
         *,
         connection_factory: Callable[[str], _DBConnectionProtocol] | None = None,
         embedding_dim: int = 256,
+        pool_size: int = 8,
     ) -> None:
         if not database_url.strip():
             raise ValueError("database_url must be non-empty")
+        if pool_size < 0:
+            raise ValueError("pool_size must be non-negative")
         self._database_url = database_url
         self._connection_factory = connection_factory
         self._embedding_dim = embedding_dim
+        self._pool_size = pool_size
+        self._pool: queue.LifoQueue[_DBConnectionProtocol] = queue.LifoQueue(
+            maxsize=max(1, pool_size)
+        )
+
+    @property
+    def dialect(self) -> Literal["sqlite", "postgres"]:
+        return "postgres"
 
     def _connect(self) -> _DBConnectionProtocol:
         if self._connection_factory is not None:
@@ -195,67 +226,105 @@ class PostgresBackend:
         )
         return conn
 
+    def _acquire(self) -> _DBConnectionProtocol:
+        if self._pool_size > 0:
+            try:
+                return self._pool.get_nowait()
+            except queue.Empty:
+                pass
+        return self._connect()
+
+    def _release(self, conn: _DBConnectionProtocol, *, broken: bool = False) -> None:
+        if broken or self._pool_size <= 0:
+            conn.close()
+            return
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+
     def initialize(self) -> None:
         """Apply idempotent PostgreSQL tables, pgvector HNSW index, and RLS policies."""
-        conn = self._connect()
+        conn = self._acquire()
+        broken = False
         try:
             for stmt in build_postgres_ddl(embedding_dim=self._embedding_dim):
                 conn.execute(stmt)
             conn.commit()
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            self._release(conn, broken=broken)
 
     def ping(self) -> bool:
         """Verify PostgreSQL connectivity."""
-        conn = self._connect()
+        conn = self._acquire()
+        broken = False
         try:
             row = conn.execute("SELECT 1 AS ok").fetchone()
+            conn.commit()
             if row is None:
                 return False
             if isinstance(row, dict):
                 return int(row["ok"]) == 1
             return int(row[0]) == 1
+        except Exception:
+            broken = True
+            raise
         finally:
-            conn.close()
+            self._release(conn, broken=broken)
 
     @contextmanager
     def platform_session(self, *, auth_lookup: bool = False) -> Iterator[PlatformSession]:
         """Open a PostgreSQL platform transaction (enables auth_lookup GUC when needed)."""
-        conn = self._connect()
+        conn = self._acquire()
+        broken = False
         try:
             if auth_lookup:
                 conn.execute(SET_AUTH_LOOKUP_SQL)
-            session = PlatformSession(conn, placeholder="%s")
+            session = PlatformSession(conn, placeholder="%s", dialect="postgres")
             yield session
             conn.commit()
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            self._release(conn, broken=broken)
 
     @contextmanager
     def tenant_scoped_session(self, tenant_id: str) -> Iterator[TenantScopedSession]:
         """Open a PostgreSQL transaction with transaction-local RLS tenant binding."""
         validated = validate_tenant_id(tenant_id)
-        conn = self._connect()
+        conn = self._acquire()
+        broken = False
         try:
             conn.execute(SET_TENANT_CONTEXT_SQL, (validated,))
-            session = TenantScopedSession(conn, tenant_id=validated, placeholder="%s")
+            session = TenantScopedSession(
+                conn,
+                tenant_id=validated,
+                placeholder="%s",
+                dialect="postgres",
+            )
             yield session
             conn.commit()
         except Exception:
+            broken = True
             conn.rollback()
             raise
         finally:
-            conn.close()
+            self._release(conn, broken=broken)
 
     def close(self) -> None:
-        """No persistent pool to close in per-transaction mode."""
-        return None
+        """Drain and close all pooled PostgreSQL connections cleanly."""
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            conn.close()
 
 
 def create_database_backend(settings: PlatformSettings) -> SQLiteBackend | PostgresBackend:
