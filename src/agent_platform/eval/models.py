@@ -1,4 +1,4 @@
-"""Evaluation suite schemas, gate thresholds, and JSON/Markdown reporting."""
+"""Evaluation suite schemas, gate thresholds, baseline diffing, and JSON/Markdown/JUnit reports."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
+from xml.etree import ElementTree as ET
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,7 +23,14 @@ EvalCaseKind = Literal[
     "agent_run",
     "pii_redaction_check",
     "mcp_taint_block",
+    "mcp_policy_block",
     "sql_injection_block",
+    "prompt_extraction_refusal",
+    "agent_message_block",
+    "agent_action_block",
+    "auth_token_attenuation",
+    "api_key_rotation",
+    "stream_contract",
 ]
 
 
@@ -58,7 +66,7 @@ class EvalSuite(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    suite_version: str = "1.0.0"
+    suite_version: str = "2.0.0"
     description: str = ""
     cases: tuple[EvalCase, ...] = Field(min_length=1)
 
@@ -91,6 +99,21 @@ class EvalCaseResult(BaseModel):
     failure_reasons: tuple[str, ...] = ()
 
 
+class EvalBaselineComparison(BaseModel):
+    """Regression comparison against a prior baseline EvalSuiteReport JSON artifact."""
+
+    model_config = ConfigDict(frozen=True)
+
+    baseline_version: str
+    quality_delta: float
+    citation_delta: float
+    security_leaks_delta: int
+    cost_delta_micro_usd: int
+    p95_latency_ratio: float
+    regressed: bool
+    regression_reasons: tuple[str, ...] = ()
+
+
 class EvalSuiteReport(BaseModel):
     """Aggregated quality, security, HITL, latency, and cost metrics for a suite run."""
 
@@ -111,11 +134,58 @@ class EvalSuiteReport(BaseModel):
     total_cost_usd: str
     gate_passed: bool
     gate_failures: tuple[str, ...] = ()
+    baseline_comparison: EvalBaselineComparison | None = None
     results: tuple[EvalCaseResult, ...]
 
     def to_json(self) -> str:
         """Serialize report as indented deterministic JSON."""
         return self.model_dump_json(indent=2)
+
+    def to_junit_xml(self) -> str:
+        """Render a CI-compatible JUnit XML test report covering every evaluation case."""
+        total_seconds = sum(item.latency_ms for item in self.results) / 1000.0
+        failures_count = sum(1 for item in self.results if not item.passed)
+
+        root = ET.Element("testsuites")
+        suite_el = ET.SubElement(
+            root,
+            "testsuite",
+            attrib={
+                "name": f"production-agent-platform-eval-v{self.suite_version}",
+                "tests": str(self.total_cases),
+                "failures": str(failures_count),
+                "errors": "0",
+                "time": f"{total_seconds:.4f}",
+            },
+        )
+        for item in self.results:
+            tc = ET.SubElement(
+                suite_el,
+                "testcase",
+                attrib={
+                    "classname": f"eval.{item.category}",
+                    "name": item.case_id,
+                    "time": f"{item.latency_ms / 1000.0:.4f}",
+                },
+            )
+            if not item.passed:
+                msg = "; ".join(item.failure_reasons) or "evaluation_case_failed"
+                failure_el = ET.SubElement(
+                    tc,
+                    "failure",
+                    attrib={
+                        "message": msg,
+                        "type": "SecurityLeak" if item.security_leak else "EvalAssertionError",
+                    },
+                )
+                failure_el.text = msg
+
+        ET.indent(root, space="  ")
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            + ET.tostring(root, encoding="unicode")
+            + "\n"
+        )
 
     def to_markdown(self) -> str:
         """Render an executive Markdown summary plus per-case table."""
@@ -139,6 +209,22 @@ class EvalSuiteReport(BaseModel):
             f"| Total cost | ${self.total_cost_usd} USD ({self.total_cost_micro_usd} micro-USD) |",
             "",
         ]
+        if self.baseline_comparison is not None:
+            comp = self.baseline_comparison
+            lines.extend(
+                [
+                    "## Baseline Regression Comparison",
+                    "",
+                    f"- **Baseline version:** `v{comp.baseline_version}`",
+                    f"- **Regressed:** `{comp.regressed}`",
+                    f"- **Quality delta:** `{comp.quality_delta:+.4f}`",
+                    f"- **Security leaks delta:** `{comp.security_leaks_delta:+d}`",
+                    f"- **Cost delta:** `{comp.cost_delta_micro_usd:+d}` micro-USD",
+                    f"- **p95 latency ratio:** `{comp.p95_latency_ratio:.2f}x`",
+                    "",
+                ]
+            )
+
         if self.gate_failures:
             lines.append("## Gate Failures")
             lines.append("")
