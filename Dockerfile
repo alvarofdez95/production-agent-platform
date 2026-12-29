@@ -20,6 +20,14 @@ RUN uv sync --locked --no-dev --no-editable \
 
 FROM python:3.12-slim AS runtime
 
+ARG APP_VERSION=0.1.0
+
+LABEL org.opencontainers.image.title="production-agent-platform" \
+      org.opencontainers.image.description="Multi-tenant production AI agent control plane with PostgreSQL RLS, multi-model failover, micro-USD FinOps, and OWASP 15/15 guardrails." \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.source="https://github.com/alvarofdez95/production-agent-platform" \
+      org.opencontainers.image.licenses="MIT"
+
 RUN groupadd --system --gid 10001 appgroup \
     && useradd --system --uid 10001 --gid 10001 --create-home appuser
 

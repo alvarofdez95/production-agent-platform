@@ -99,3 +99,10 @@ addopts = "-ra --strict-markers"
 markers = [
     "postgres: integration tests requiring a live PostgreSQL database with pgvector (DATABASE_URL)",
 ]
+
+[tool.coverage.run]
+source = ["src/agent_platform"]
+
+[tool.coverage.report]
+fail_under = 94
+show_missing = true

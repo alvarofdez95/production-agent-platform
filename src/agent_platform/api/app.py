@@ -241,7 +241,13 @@ def create_app(
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         owns_backend = backend is None
         active_backend: DatabaseBackend = backend or create_database_backend(effective_settings)
-        active_backend.initialize()
+        if active_backend.dialect == "postgres":
+            with active_backend.platform_session() as init_check_session:
+                tbl_row = init_check_session.fetchone("SELECT to_regclass('public.tenants') AS tbl")
+            if tbl_row is None or tbl_row.get("tbl") is None:
+                active_backend.initialize()
+        else:
+            active_backend.initialize()
         if seed_demo_data:
             seed_demo_business_data(active_backend)
 

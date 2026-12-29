@@ -1,3 +1,7 @@
+data "aws_caller_identity" "current" {}
+
+data "aws_region" "current" {}
+
 data "aws_iam_policy_document" "ecs_assume" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -99,20 +103,55 @@ resource "aws_iam_role" "github_deploy" {
 }
 
 data "aws_iam_policy_document" "github_deploy_policy" {
+  # AWS IAM requires resource "*" for ecr:GetAuthorizationToken
   statement {
-    sid = "ECRPushAndECSDeploy"
+    sid       = "ECRGetAuthToken"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+
+  # Repository-level push actions strictly scoped to this environment's ECR repository ARN
+  statement {
+    sid = "ECRPushScopedRepository"
     actions = [
-      "ecr:GetAuthorizationToken",
       "ecr:BatchCheckLayerAvailability",
       "ecr:CompleteLayerUpload",
       "ecr:InitiateLayerUpload",
       "ecr:PutImage",
       "ecr:UploadLayerPart",
+    ]
+    resources = [
+      "arn:aws:ecr:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:repository/${var.name_prefix}",
+    ]
+  }
+
+  statement {
+    sid = "ECSDeployScopedService"
+    actions = [
       "ecs:DescribeServices",
+      "ecs:UpdateService",
+    ]
+    resources = [
+      "arn:aws:ecs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:service/${var.name_prefix}-cluster/${var.name_prefix}-service",
+    ]
+  }
+
+  statement {
+    sid = "ECSRunScopedTaskDefinition"
+    actions = [
+      "ecs:RunTask",
+    ]
+    resources = [
+      "arn:aws:ecs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:task-definition/${var.name_prefix}:*",
+    ]
+  }
+
+  # Describe/Register task definitions cannot be resource-scoped in AWS IAM
+  statement {
+    sid = "ECSTaskDefinitionReadRegister"
+    actions = [
       "ecs:DescribeTaskDefinition",
       "ecs:RegisterTaskDefinition",
-      "ecs:RunTask",
-      "ecs:UpdateService",
     ]
     resources = ["*"]
   }

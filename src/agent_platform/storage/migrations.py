@@ -438,9 +438,10 @@ def build_postgres_ddl(*, embedding_dim: int = 256) -> list[str]:
                 "tenant_id = current_setting('app.current_tenant_id', true) "
                 "OR current_setting('app.auth_lookup', true) = 'on'"
             )
+            check_clause = using_clause
         else:
             using_clause = "tenant_id = current_setting('app.current_tenant_id', true)"
-        check_clause = "tenant_id = current_setting('app.current_tenant_id', true)"
+            check_clause = using_clause
         statements.append(
             f"CREATE POLICY {table}_tenant_isolation ON {table} "
             f"USING ({using_clause}) WITH CHECK ({check_clause});"

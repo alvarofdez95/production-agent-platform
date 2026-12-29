@@ -40,7 +40,9 @@ def test_dockerfile_and_dockerignore_security_invariants() -> None:
     assert "--extra postgres" in dockerfile
     assert "--extra aws" in dockerfile
 
-    # Non-root UID 10001 and /health HEALTHCHECK
+    # Non-root UID 10001, OCI labels, and /health HEALTHCHECK
+    assert "ARG APP_VERSION=" in dockerfile
+    assert "org.opencontainers.image.version" in dockerfile
     assert "appuser" in dockerfile
     assert "10001" in dockerfile
     assert re.search(r"^USER\s+(?:10001:10001|appuser)", dockerfile, re.MULTILINE) is not None
@@ -137,7 +139,7 @@ def test_terraform_modules_eu_residency_encryption_least_privilege_and_finops() 
     assert "readonlyRootFilesystem = true" in ecs_tf
     assert "secrets" in ecs_tf
 
-    # IAM & OIDC: separated execution/task roles, scoped Bedrock, OIDC locked to repo
+    # IAM & OIDC: separated execution/task roles, scoped Bedrock + ECR ARN, OIDC locked to repo
     iam_tf = (TERRAFORM_DIR / "modules" / "security_iam" / "main.tf").read_text(encoding="utf-8")
     assert 'resource "aws_iam_role" "ecs_execution"' in iam_tf
     assert 'resource "aws_iam_role" "ecs_task"' in iam_tf
@@ -145,6 +147,8 @@ def test_terraform_modules_eu_residency_encryption_least_privilege_and_finops() 
     assert "bedrock:InvokeModelWithResponseStream" in iam_tf
     assert "token.actions.githubusercontent.com" in iam_tf
     assert 'values   = ["repo:${var.github_repository}:*"]' in iam_tf
+    assert "ECRPushScopedRepository" in iam_tf
+    assert ":repository/${var.name_prefix}" in iam_tf
 
     # Observability & FinOps: CloudWatch dashboard + aws_budgets_budget guardrail
     obs_tf = (TERRAFORM_DIR / "modules" / "observability_finops" / "main.tf").read_text(
@@ -161,10 +165,23 @@ def test_terraform_modules_eu_residency_encryption_least_privilege_and_finops() 
 
 
 def test_ci_and_oidc_deploy_workflows_enforce_keyless_security() -> None:
-    ci = yaml.safe_load(
-        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    )
-    assert {"quality-and-tests", "terraform-validate", "docker-build"}.issubset(ci["jobs"].keys())
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci = yaml.safe_load(ci_text)
+    assert {
+        "quality-and-tests",
+        "dependency-audit",
+        "postgres-valkey-integration",
+        "terraform-validate",
+        "docker-build",
+    }.issubset(ci["jobs"].keys())
+    assert ci["jobs"]["quality-and-tests"]["strategy"]["matrix"]["python-version"] == [
+        "3.12",
+        "3.13",
+    ]
+    assert "pgvector/pgvector:pg16" in ci_text
+    assert "valkey/valkey:8-alpine" in ci_text
+    assert "uv audit --locked" in ci_text
+    assert "--read-only" in ci_text
 
     deploy_text = (REPO_ROOT / ".github" / "workflows" / "deploy-aws.yml").read_text(
         encoding="utf-8"
@@ -175,3 +192,4 @@ def test_ci_and_oidc_deploy_workflows_enforce_keyless_security() -> None:
     assert "AWS_ACCESS_KEY_ID" not in deploy_text
     assert "AWS_SECRET_ACCESS_KEY" not in deploy_text
     assert "agent-platform-eval" in deploy_text
+    assert "APP_VERSION=" in deploy_text
