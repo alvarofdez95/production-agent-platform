@@ -182,7 +182,9 @@ async def test_live_postgres16_pgvector_nobypassrls_and_valkey_lua() -> None:
                 json={"query": "Expediente PGVector soberano Europa", "top_k": 5},
             )
             assert search_beta.status_code == 200
-            assert "Expediente PGVector" not in search_beta.text
+            beta_hits = search_beta.json()["hits"]
+            assert all(hit["tenant_id"] == "beta-corp" for hit in beta_hits)
+            assert all("Expediente PGVector" not in hit["title"] for hit in beta_hits)
 
             erased = client.post(
                 "/v1/gdpr/erasure",
