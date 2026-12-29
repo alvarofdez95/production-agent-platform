@@ -12,7 +12,7 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <div>
         <h1>Production Agent Platform</h1>
-        <p class="subtitle">Multi-Tenant Control Plane · SSE · HITL · FinOps</p>
+        <p class="subtitle">Multi-Tenant Control Plane · SSE · Audit Chain · HITL · GDPR · FinOps</p>
       </div>
     </div>
     <form id="auth-form" class="auth-bar" autocomplete="off">
@@ -30,11 +30,33 @@
   </header>
 
   <section id="identity-bar" class="identity-bar" hidden>
-    <span id="identity-badge" class="badge"></span>
+    <div class="identity-left">
+      <span id="identity-badge" class="badge"></span>
+      <span id="trace-badge" class="badge badge-muted" hidden></span>
+    </div>
     <span id="status-message" class="status-text">Ready</span>
   </section>
 
-  <main class="layout">
+  <nav class="tab-bar" role="tablist" aria-label="Console Workspace">
+    <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="runner">
+      Live Runner (SSE)
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="runs">
+      Runs &amp; Audit Chain
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="hitl">
+      HITL &amp; Credit Notes
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="kb">
+      KB &amp; GDPR Art. 17
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="finops">
+      FinOps, Health &amp; Keys
+    </button>
+  </nav>
+
+  <!-- TAB 1: Live Runner (SSE) -->
+  <section id="panel-runner" class="tab-panel layout" role="tabpanel">
     <section class="panel panel-main">
       <h2>Live Agent Runner (SSE)</h2>
       <form id="run-form" class="stack">
@@ -55,6 +77,16 @@
             </select>
           </label>
         </div>
+        <div class="form-row-two">
+          <label class="field">
+            <span>Max Cost Cap (USD, optional)</span>
+            <input id="max-cost-input" type="number" step="0.01" min="0.01" max="50" placeholder="0.50">
+          </label>
+          <label class="field">
+            <span>Idempotency-Key (optional)</span>
+            <input id="idempotency-input" type="text" maxlength="128" placeholder="req-key-001">
+          </label>
+        </div>
         <label class="field">
           <span>Prompt</span>
           <textarea
@@ -66,9 +98,18 @@
         </label>
         <div class="actions">
           <button type="submit" id="run-btn" class="btn-primary" disabled>Run Stream</button>
-          <button type="button" id="refresh-btn" class="btn-secondary" disabled>Refresh Inbox &amp; Cost</button>
+          <button type="button" id="refresh-btn" class="btn-secondary" disabled>Refresh All</button>
+          <button type="button" id="export-json-btn" class="btn-secondary" disabled>Export JSON</button>
+          <button type="button" id="export-md-btn" class="btn-secondary" disabled>Export Markdown</button>
         </div>
       </form>
+
+      <div id="run-metrics-bar" class="metrics-bar" hidden>
+        <span id="metric-run-id" class="pill"></span>
+        <span id="metric-status" class="pill"></span>
+        <span id="metric-cost" class="pill"></span>
+        <span id="metric-latency" class="pill"></span>
+      </div>
 
       <div class="section-block">
         <h3>Execution Timeline</h3>
@@ -82,7 +123,7 @@
     </section>
 
     <aside class="panel panel-side">
-      <div class="section-block">
+      <div class="section-block-top">
         <h2>Evidence Citations [E#]</h2>
         <div id="citations-list" class="card-list">
           <p class="muted">Citations from the latest run appear here.</p>
@@ -90,20 +131,270 @@
       </div>
 
       <div class="section-block">
-        <h2>HITL Approval Inbox</h2>
-        <div id="approvals-list" class="card-list">
-          <p class="muted">No pending approvals.</p>
-        </div>
-      </div>
-
-      <div class="section-block">
-        <h2>Tenant Cost &amp; Quota (Day)</h2>
-        <div id="cost-summary" class="cost-box">
-          <p class="muted">Sign in as tenant_admin to inspect detailed cost ledger metrics.</p>
+        <h2>Quick Cost Snapshot (Day)</h2>
+        <div id="cost-summary-quick" class="cost-box">
+          <p class="muted">Connect as tenant_admin to inspect FinOps metrics.</p>
         </div>
       </div>
     </aside>
-  </main>
+  </section>
+
+  <!-- TAB 2: Runs & Audit Chain -->
+  <section id="panel-runs" class="tab-panel layout-single" role="tabpanel" hidden>
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Runs History &amp; SHA-256 Audit Chain</h2>
+        <div class="actions">
+          <button type="button" id="refresh-runs-btn" class="btn-secondary" disabled>Refresh Runs</button>
+          <button type="button" id="verify-chain-btn" class="btn-primary" disabled>Verify Tenant SHA-256 Chain</button>
+        </div>
+      </div>
+      <div id="audit-chain-banner" class="banner" hidden></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Run ID</th>
+              <th>Agent</th>
+              <th>Status</th>
+              <th>Model</th>
+              <th>Cost (micro-USD)</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="runs-tbody">
+            <tr><td colspan="6" class="muted">Connect to load tenant run history.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="section-block">
+        <h3>Selected Run Audit Events</h3>
+        <div id="run-audit-detail" class="card-list">
+          <p class="muted">Select a run to inspect its cryptographic audit trail.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: HITL & Credit Notes -->
+  <section id="panel-hitl" class="tab-panel layout" role="tabpanel" hidden>
+    <section class="panel">
+      <div class="panel-header">
+        <h2>HITL Approval Inbox</h2>
+        <div class="actions">
+          <select id="approvals-filter" aria-label="Approval status filter">
+            <option value="pending">Pending only</option>
+            <option value="all">All decisions</option>
+          </select>
+          <button type="button" id="refresh-hitl-btn" class="btn-secondary" disabled>Refresh</button>
+        </div>
+      </div>
+      <div id="approvals-list" class="card-list">
+        <p class="muted">No pending approvals.</p>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <div class="panel-header">
+        <h2>Persisted Credit Notes (RLS)</h2>
+        <button type="button" id="refresh-credit-notes-btn" class="btn-secondary" disabled>Refresh</button>
+      </div>
+      <div id="credit-notes-list" class="card-list">
+        <p class="muted">Approved credit notes persisted under tenant RLS appear here.</p>
+      </div>
+    </aside>
+  </section>
+
+  <!-- TAB 4: KB & GDPR Art. 17 -->
+  <section id="panel-kb" class="tab-panel layout" role="tabpanel" hidden>
+    <section class="panel">
+      <h2>Ingest Knowledge Base Document</h2>
+      <form id="kb-ingest-form" class="stack">
+        <div class="form-row-two">
+          <label class="field">
+            <span>Title</span>
+            <input id="kb-title-input" type="text" maxlength="200" placeholder="EU Compliance Policy" required>
+          </label>
+          <label class="field">
+            <span>Source</span>
+            <input id="kb-source-input" type="text" maxlength="200" placeholder="policies/eu_policy.md" required>
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="field">
+            <span>Trust Level</span>
+            <select id="kb-trust-select">
+              <option value="verified_internal">verified_internal</option>
+              <option value="internal_unverified">internal_unverified</option>
+              <option value="external_untrusted">external_untrusted</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Data Subject ID (optional)</span>
+            <input id="kb-subject-input" type="text" maxlength="128" placeholder="subj_customer_01">
+          </label>
+          <label class="field">
+            <span>PII Mode</span>
+            <select id="kb-pii-mode-select">
+              <option value="mask">mask</option>
+              <option value="pseudonymize">pseudonymize</option>
+            </select>
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input id="kb-redact-checkbox" type="checkbox" checked>
+          <span>Automatically detect and redact Spanish/EU PII (DNI/NIE/IBAN/Email/Phone)</span>
+        </label>
+        <label class="field">
+          <span>Markdown Content</span>
+          <textarea id="kb-content-input" rows="4" placeholder="# Policy&#10;Document content..." required></textarea>
+        </label>
+        <div class="actions">
+          <button type="submit" id="kb-ingest-btn" class="btn-primary" disabled>Ingest Document</button>
+          <button type="button" id="refresh-kb-btn" class="btn-secondary" disabled>Refresh Docs</button>
+        </div>
+      </form>
+
+      <div class="section-block">
+        <h3>Tenant Documents</h3>
+        <div id="kb-docs-list" class="card-list">
+          <p class="muted">Connect to inspect knowledge base documents.</p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <h2>GDPR Art. 17 Physical Erasure</h2>
+      <form id="gdpr-form" class="stack">
+        <label class="field">
+          <span>Data Subject ID</span>
+          <input id="gdpr-subject-input" type="text" maxlength="128" placeholder="subj_customer_01" required>
+        </label>
+        <div class="actions">
+          <button type="submit" id="gdpr-erase-btn" class="btn-reject" disabled>Execute Physical Erasure</button>
+          <button type="button" id="gdpr-inspect-btn" class="btn-secondary" disabled>Inspect Vectors</button>
+        </div>
+      </form>
+      <div class="section-block">
+        <h3>Signed Erasure Receipt / Inspection</h3>
+        <pre id="gdpr-output" class="output-box output-small">Requires tenant_admin role.</pre>
+      </div>
+    </aside>
+  </section>
+
+  <!-- TAB 5: FinOps, Health & Keys -->
+  <section id="panel-finops" class="tab-panel layout" role="tabpanel" hidden>
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Tenant FinOps &amp; Budget Controls</h2>
+        <div class="actions">
+          <select id="usage-period-select" aria-label="Usage period">
+            <option value="day">Day</option>
+            <option value="month">Month</option>
+          </select>
+          <button type="button" id="refresh-finops-btn" class="btn-secondary" disabled>Refresh</button>
+        </div>
+      </div>
+      <div id="cost-summary" class="cost-box">
+        <p class="muted">Sign in as tenant_admin to inspect usage summary.</p>
+      </div>
+
+      <div class="section-block">
+        <h3>Update Tenant Budget Ceilings (micro-USD)</h3>
+        <form id="budget-form" class="stack">
+          <div class="form-row-two">
+            <label class="field">
+              <span>Daily Budget (micro-USD)</span>
+              <input id="budget-daily-input" type="number" min="1" placeholder="5000000">
+            </label>
+            <label class="field">
+              <span>Monthly Budget (micro-USD)</span>
+              <input id="budget-monthly-input" type="number" min="1" placeholder="50000000">
+            </label>
+          </div>
+          <div class="form-row-two">
+            <label class="field">
+              <span>Max Run Cost (micro-USD)</span>
+              <input id="budget-run-input" type="number" min="1" placeholder="500000">
+            </label>
+            <label class="field">
+              <span>Alert Threshold (%)</span>
+              <input id="budget-alert-input" type="number" min="1" max="100" placeholder="80">
+            </label>
+          </div>
+          <button type="submit" id="budget-save-btn" class="btn-primary" disabled>Save Budget Policy</button>
+        </form>
+      </div>
+
+      <div class="section-block">
+        <div class="panel-header">
+          <h3>Platform Readiness &amp; Circuit Breakers (/ready)</h3>
+          <button type="button" id="refresh-health-btn" class="btn-secondary">Check /ready</button>
+        </div>
+        <div id="health-box" class="cost-box">
+          <p class="muted">Click Check /ready to inspect storage, Valkey, and provider breakers.</p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <h2>API Keys &amp; Short-Lived JWT</h2>
+      <div id="secret-banner" class="banner banner-warn" hidden>
+        <div id="secret-banner-text" class="mono-break"></div>
+        <button type="button" id="clear-secret-btn" class="btn-secondary">Clear From Screen</button>
+      </div>
+
+      <form id="create-key-form" class="stack">
+        <h3>Create Tenant API Key</h3>
+        <div class="form-row-two">
+          <label class="field">
+            <span>Key Name</span>
+            <input id="key-name-input" type="text" maxlength="120" placeholder="ci-operator" required>
+          </label>
+          <label class="field">
+            <span>Role</span>
+            <select id="key-role-select">
+              <option value="viewer">viewer</option>
+              <option value="operator" selected>operator</option>
+              <option value="tenant_admin">tenant_admin</option>
+            </select>
+          </label>
+        </div>
+        <button type="submit" id="create-key-btn" class="btn-primary" disabled>Create API Key</button>
+      </form>
+
+      <div class="section-block">
+        <h3>Mint Short-Lived JWT (Attenuation)</h3>
+        <form id="jwt-form" class="stack">
+          <div class="form-row-two">
+            <label class="field">
+              <span>Attenuated Role</span>
+              <select id="jwt-role-select">
+                <option value="">Same as API key</option>
+                <option value="viewer">viewer</option>
+                <option value="operator">operator</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>TTL (seconds)</span>
+              <input id="jwt-ttl-input" type="number" min="60" max="86400" value="900">
+            </label>
+          </div>
+          <button type="submit" id="mint-jwt-btn" class="btn-secondary" disabled>Exchange for JWT</button>
+        </form>
+      </div>
+
+      <div class="section-block">
+        <div class="panel-header">
+          <h3>Tenant API Keys</h3>
+          <button type="button" id="refresh-keys-btn" class="btn-secondary" disabled>Refresh</button>
+        </div>
+        <div id="keys-list" class="card-list">
+          <p class="muted">Requires tenant_admin role.</p>
+        </div>
+      </div>
+    </aside>
+  </section>
 
   <script src="/console/app.js" defer></script>
 </body>
