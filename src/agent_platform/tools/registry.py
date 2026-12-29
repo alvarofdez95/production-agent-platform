@@ -81,7 +81,7 @@ def build_default_tool_registry(
     kb_tool = KBSearchTool(retriever)
     sql_tool = SQLAnalyticsTool(
         backend,
-        sql_guard=SQLGuard(),
+        sql_guard=SQLGuard(dialect=backend.dialect),
         gateway=gateway,
         nl_to_sql_model=settings.llm_default_model,
     )

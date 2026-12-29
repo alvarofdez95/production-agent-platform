@@ -17,6 +17,7 @@ POSTGRES_RLS_TABLES: tuple[str, ...] = (
     *CORE_RLS_TABLES,
     "customers",
     "sales",
+    "credit_notes",
 )
 
 
@@ -204,6 +205,20 @@ def build_sqlite_ddl() -> list[str]:
         );
         """.strip(),
         "CREATE INDEX IF NOT EXISTS idx_sales_tenant ON sales(tenant_id);",
+        """
+        CREATE TABLE IF NOT EXISTS credit_notes (
+            credit_note_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+            customer_id TEXT NOT NULL REFERENCES customers(customer_id) ON DELETE CASCADE,
+            company_name TEXT NOT NULL,
+            amount_eur REAL NOT NULL,
+            reason TEXT NOT NULL,
+            approved_by_token TEXT,
+            status TEXT NOT NULL DEFAULT 'issued',
+            created_at TEXT NOT NULL
+        );
+        """.strip(),
+        "CREATE INDEX IF NOT EXISTS idx_credit_notes_tenant ON credit_notes(tenant_id);",
     ]
 
 
@@ -398,6 +413,20 @@ def build_postgres_ddl(*, embedding_dim: int = 256) -> list[str]:
         );
         """.strip(),
         "CREATE INDEX IF NOT EXISTS idx_sales_tenant ON sales(tenant_id);",
+        """
+        CREATE TABLE IF NOT EXISTS credit_notes (
+            credit_note_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+            customer_id TEXT NOT NULL REFERENCES customers(customer_id) ON DELETE CASCADE,
+            company_name TEXT NOT NULL,
+            amount_eur DOUBLE PRECISION NOT NULL,
+            reason TEXT NOT NULL,
+            approved_by_token TEXT,
+            status TEXT NOT NULL DEFAULT 'issued',
+            created_at TIMESTAMPTZ NOT NULL
+        );
+        """.strip(),
+        "CREATE INDEX IF NOT EXISTS idx_credit_notes_tenant ON credit_notes(tenant_id);",
     ]
 
     for table in POSTGRES_RLS_TABLES:

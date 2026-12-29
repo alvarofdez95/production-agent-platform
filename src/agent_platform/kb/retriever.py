@@ -16,6 +16,7 @@ from agent_platform.kb.embeddings import (
     DeterministicHashEmbeddingProvider,
     EmbeddingProvider,
     cosine_similarity,
+    format_pgvector_literal,
     tokenize_for_search,
 )
 from agent_platform.kb.models import ErasureReceipt, KBDocument, SearchHit
@@ -141,27 +142,50 @@ class HybridRetriever:
             )
             for chunk_slice, vector in zip(slices, embeddings, strict=True):
                 chunk_id = f"chk_{uuid.uuid4().hex[:16]}"
-                session.execute(
-                    """
-                    INSERT INTO document_chunks (
-                        chunk_id, doc_id, tenant_id, data_subject_id,
-                        chunk_index, heading, content, embedding_json,
-                        trust_level, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        chunk_id,
-                        effective_doc_id,
-                        session.tenant_id,
-                        data_subject_id,
-                        chunk_slice.chunk_index,
-                        chunk_slice.heading,
-                        chunk_slice.content,
-                        json.dumps([round(v, 6) for v in vector]),
-                        trust_level.value,
-                        created_at.isoformat(),
-                    ),
-                )
+                if session.dialect == "postgres":
+                    session.execute(
+                        """
+                        INSERT INTO document_chunks (
+                            chunk_id, doc_id, tenant_id, data_subject_id,
+                            chunk_index, heading, content, embedding,
+                            trust_level, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?::vector, ?, ?)
+                        """,
+                        (
+                            chunk_id,
+                            effective_doc_id,
+                            session.tenant_id,
+                            data_subject_id,
+                            chunk_slice.chunk_index,
+                            chunk_slice.heading,
+                            chunk_slice.content,
+                            format_pgvector_literal(vector),
+                            trust_level.value,
+                            created_at.isoformat(),
+                        ),
+                    )
+                else:
+                    session.execute(
+                        """
+                        INSERT INTO document_chunks (
+                            chunk_id, doc_id, tenant_id, data_subject_id,
+                            chunk_index, heading, content, embedding_json,
+                            trust_level, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            chunk_id,
+                            effective_doc_id,
+                            session.tenant_id,
+                            data_subject_id,
+                            chunk_slice.chunk_index,
+                            chunk_slice.heading,
+                            chunk_slice.content,
+                            json.dumps([round(v, 6) for v in vector]),
+                            trust_level.value,
+                            created_at.isoformat(),
+                        ),
+                    )
 
         return KBDocument(
             doc_id=effective_doc_id,
@@ -249,33 +273,55 @@ class HybridRetriever:
         if not cleaned_query:
             return []
 
+        query_vec = self._embedder.embed_texts([cleaned_query])[0]
+        query_tokens = tokenize_for_search(cleaned_query)
+
         with self._backend.tenant_scoped_session(tenant_id) as session:
-            rows = session.fetchall(
-                """
-                SELECT c.chunk_id, c.doc_id, c.tenant_id, c.data_subject_id,
-                       c.heading, c.content, c.embedding_json, c.trust_level,
-                       d.title, d.source
-                FROM document_chunks c
-                JOIN documents d
-                    ON d.doc_id = c.doc_id AND d.tenant_id = c.tenant_id
-                WHERE c.tenant_id = ?
-                ORDER BY c.chunk_id ASC
-                """,
-                (session.tenant_id,),
-            )
+            if session.dialect == "postgres":
+                vec_literal = format_pgvector_literal(query_vec)
+                candidate_limit = max(top_k * 10, 50)
+                rows = session.fetchall(
+                    """
+                    SELECT c.chunk_id, c.doc_id, c.tenant_id, c.data_subject_id,
+                           c.heading, c.content, c.trust_level,
+                           d.title, d.source,
+                           (1.0 - (c.embedding <=> ?::vector)) AS vector_score
+                    FROM document_chunks c
+                    JOIN documents d
+                        ON d.doc_id = c.doc_id AND d.tenant_id = c.tenant_id
+                    WHERE c.tenant_id = ?
+                    ORDER BY c.embedding <=> ?::vector ASC, c.chunk_id ASC
+                    LIMIT ?
+                    """,
+                    (vec_literal, session.tenant_id, vec_literal, candidate_limit),
+                )
+            else:
+                rows = session.fetchall(
+                    """
+                    SELECT c.chunk_id, c.doc_id, c.tenant_id, c.data_subject_id,
+                           c.heading, c.content, c.embedding_json, c.trust_level,
+                           d.title, d.source
+                    FROM document_chunks c
+                    JOIN documents d
+                        ON d.doc_id = c.doc_id AND d.tenant_id = c.tenant_id
+                    WHERE c.tenant_id = ?
+                    ORDER BY c.chunk_id ASC
+                    """,
+                    (session.tenant_id,),
+                )
 
         if not rows:
             return []
 
-        query_vec = self._embedder.embed_texts([cleaned_query])[0]
-        query_tokens = tokenize_for_search(cleaned_query)
-
         vec_scores: list[float] = []
         docs_tokens: list[list[str]] = []
         for row in rows:
-            raw_emb = row["embedding_json"]
-            chunk_vec = json.loads(raw_emb) if isinstance(raw_emb, str) else list(raw_emb)
-            vec_scores.append(cosine_similarity(query_vec, chunk_vec))
+            if "vector_score" in row and row["vector_score"] is not None:
+                vec_scores.append(float(row["vector_score"]))
+            else:
+                raw_emb = row["embedding_json"]
+                chunk_vec = json.loads(raw_emb) if isinstance(raw_emb, str) else list(raw_emb)
+                vec_scores.append(cosine_similarity(query_vec, chunk_vec))
             searchable_text = f"{row['title']} {row['heading']} {row['content']}"
             docs_tokens.append(tokenize_for_search(searchable_text))
 

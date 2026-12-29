@@ -264,42 +264,54 @@ def test_postgres_backend_applies_rls_context_and_ddl() -> None:
     backend = PostgresBackend(
         "postgresql://user:pass@localhost:5432/platform",
         connection_factory=_factory,
+        pool_size=2,
     )
+    assert backend.dialect == "postgres"
     backend.initialize()
     assert connections[-1].committed is True
-    assert connections[-1].closed is True
+    # Pooled connection stays open and is reused on subsequent calls.
+    assert connections[-1].closed is False
     assert any("ENABLE ROW LEVEL SECURITY" in sql for sql, _ in connections[-1].executed)
 
     assert backend.ping() is True
+    assert len(connections) == 1
 
     with backend.tenant_scoped_session("acme") as session:
         assert session.tenant_id == "acme"
         assert session.placeholder == "%s"
+        assert session.dialect == "postgres"
         session.execute("SELECT * FROM agent_runs WHERE tenant_id = ?", ("acme",))
 
     tenant_conn = connections[-1]
-    assert tenant_conn.executed[0] == (SET_TENANT_CONTEXT_SQL, ("acme",))
-    assert tenant_conn.executed[1] == (
+    assert (SET_TENANT_CONTEXT_SQL, ("acme",)) in tenant_conn.executed
+    assert (
         "SELECT * FROM agent_runs WHERE tenant_id = %s",
         ("acme",),
-    )
+    ) in tenant_conn.executed
     assert tenant_conn.committed is True
-    assert tenant_conn.closed is True
 
     with backend.platform_session(auth_lookup=True) as psession:
         psession.execute("SELECT * FROM api_keys WHERE key_id = ?", ("1234567890ab",))
     auth_conn = connections[-1]
-    assert auth_conn.executed[0] == (SET_AUTH_LOOKUP_SQL, ())
+    assert (SET_AUTH_LOOKUP_SQL, ()) in auth_conn.executed
 
+    # Error rolls back and immediately closes the tainted connection without returning to pool.
     with pytest.raises(RuntimeError, match="boom"), backend.tenant_scoped_session("acme"):
         raise RuntimeError("boom")
     assert connections[-1].rolled_back is True
     assert connections[-1].closed is True
 
+    # Next healthy call opens a fresh connection, then close() drains and closes the pool.
+    assert backend.ping() is True
+    assert len(connections) == 2
+    assert connections[-1].closed is False
     backend.close()
+    assert connections[-1].closed is True
 
     with pytest.raises(ValueError, match="database_url"):
         PostgresBackend("   ")
+    with pytest.raises(ValueError, match="pool_size"):
+        PostgresBackend("postgresql://u:p@localhost/db", pool_size=-1)
 
 
 def test_create_database_backend_factory(tmp_path: Path) -> None:
