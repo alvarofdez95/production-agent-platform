@@ -86,6 +86,46 @@ class IssuedAPIKeyResponse(BaseModel):
     warning: str = "Store this API key securely now. It will never be shown again."
 
 
+class RotateAPIKeyRequest(BaseModel):
+    """Optional overrides when rotating an active tenant API key."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class RotatedAPIKeyResponse(BaseModel):
+    """Atomic key rotation result returning the revoked ID and replacement plaintext key."""
+
+    model_config = ConfigDict(frozen=True)
+
+    revoked_key_id: str
+    key: APIKeyPublicView
+    api_key: str
+    warning: str = "Store this rotated API key securely now. The previous key is revoked."
+
+
+class TokenExchangeRequest(BaseModel):
+    """Exchange a valid API key for a short-lived HS256 JWT (attenuation only)."""
+
+    ttl_seconds: int | None = Field(default=None, ge=60, le=86400)
+    role: Role | None = None
+
+
+class IssuedTokenResponse(BaseModel):
+    """Short-lived Bearer JWT response minted via `POST /v1/auth/token`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    expires_in: int
+    expires_at: datetime
+    tenant_id: str
+    subject_id: str
+    role: Role
+    scopes: list[str]
+
+
 class RunCreateRequest(BaseModel):
     """Request payload for `POST /v1/runs` and `POST /v1/runs/stream`."""
 

@@ -50,6 +50,7 @@ class RunStreamEvent(BaseModel):
         "token.delta",
         "citations.validated",
         "run.completed",
+        "run.error",
     ]
     run_id: str
     tenant_id: str

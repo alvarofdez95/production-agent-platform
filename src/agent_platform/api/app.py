@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import uuid
@@ -30,14 +31,20 @@ from agent_platform.api.schemas import (
     GDPRErasureRequest,
     HealthResponse,
     IssuedAPIKeyResponse,
+    IssuedTokenResponse,
     KBDocumentIngestRequest,
     KBSearchRequest,
     MCPToolCallRequest,
     ReadinessResponse,
+    RotateAPIKeyRequest,
+    RotatedAPIKeyResponse,
     RunCreateRequest,
     SQLQueryRequest,
+    TokenExchangeRequest,
 )
 from agent_platform.auth import (
+    ROLE_DEFAULT_SCOPES,
+    ROLE_LEVELS,
     Authenticator,
     AuthError,
     InMemorySlidingWindowRateLimiter,
@@ -50,6 +57,7 @@ from agent_platform.auth import (
     create_redis_rate_limiter,
     extract_idempotency_key,
     generate_api_key,
+    issue_jwt,
     require_principal,
     require_role,
     utc_now,
@@ -93,6 +101,7 @@ from agent_platform.storage import (
     ApprovalRepository,
     AuditEventRepository,
     CostLedgerRepository,
+    CreditNoteRepository,
     DatabaseBackend,
     RunRepository,
     StorageAuthStore,
@@ -161,6 +170,7 @@ class PlatformAppContainer:
         self.runs = RunRepository(backend)
         self.approvals = ApprovalRepository(backend)
         self.ledger = CostLedgerRepository(backend)
+        self.credit_notes = CreditNoteRepository(backend)
 
 
 def _error_response(
@@ -569,6 +579,65 @@ def create_app(
             },
         }
 
+    @app.post("/v1/auth/token", response_model=IssuedTokenResponse, tags=["auth"])
+    async def exchange_api_key_for_token(
+        body: TokenExchangeRequest,
+        principal: Annotated[Principal, Depends(require_principal)],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> IssuedTokenResponse:
+        """Exchange a verified API key for a short-lived HS256 JWT (attenuation only)."""
+        if principal.auth_method != "api_key":
+            raise AuthError(
+                status_code=403,
+                error_code="api_key_required",
+                message="Only API key credentials may be exchanged for short-lived JWTs",
+            )
+        target_role = body.role or principal.role
+        if ROLE_LEVELS[target_role] > ROLE_LEVELS[principal.role]:
+            raise AuthError(
+                status_code=403,
+                error_code="privilege_escalation_denied",
+                message=(
+                    f"Cannot escalate JWT role from '{principal.role.value}' "
+                    f"to '{target_role.value}'"
+                ),
+            )
+        max_ttl = container.settings.auth_jwt_ttl_seconds
+        effective_ttl = min(body.ttl_seconds or max_ttl, max_ttl)
+        now = utc_now()
+        target_scopes = ROLE_DEFAULT_SCOPES[target_role]
+        token = issue_jwt(
+            subject_id=principal.subject_id,
+            tenant_id=principal.tenant_id,
+            role=target_role,
+            secret=container.settings.auth_jwt_secret.get_secret_value(),
+            issuer=container.settings.auth_jwt_issuer,
+            audience=container.settings.auth_jwt_audience,
+            ttl_seconds=effective_ttl,
+            scopes=target_scopes,
+            budget_tier=principal.budget_tier,
+            now=now,
+        )
+        container.audit_logger.record(
+            tenant_id=principal.tenant_id,
+            event_type="auth.token_exchanged",
+            actor_id=principal.subject_id,
+            payload={
+                "source_role": principal.role.value,
+                "issued_role": target_role.value,
+                "ttl_seconds": effective_ttl,
+            },
+        )
+        return IssuedTokenResponse(
+            access_token=token,
+            expires_in=effective_ttl,
+            expires_at=now + timedelta(seconds=effective_ttl),
+            tenant_id=principal.tenant_id,
+            subject_id=principal.subject_id,
+            role=target_role,
+            scopes=sorted(target_scopes),
+        )
+
     @app.post("/v1/admin/api-keys", response_model=IssuedAPIKeyResponse, tags=["admin"])
     async def create_api_key(
         body: CreateAPIKeyRequest,
@@ -661,6 +730,90 @@ def create_app(
         )
         return {"status": "revoked", "key_id": key_id, "tenant_id": principal.tenant_id}
 
+    @app.post(
+        "/v1/admin/api-keys/{key_id}/rotate",
+        response_model=RotatedAPIKeyResponse,
+        tags=["admin"],
+    )
+    async def rotate_api_key(
+        key_id: str,
+        body: RotateAPIKeyRequest,
+        principal: Annotated[Principal, Depends(require_role(Role.TENANT_ADMIN))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+    ) -> RotatedAPIKeyResponse:
+        """Atomically revoke an existing tenant API key and issue a replacement key."""
+        existing = next(
+            (
+                rec
+                for rec in container.api_keys.list_keys(principal.tenant_id)
+                if rec.key_id == key_id
+            ),
+            None,
+        )
+        if existing is None or existing.revoked_at is not None:
+            raise RuntimeEngineError(
+                f"Active API key '{key_id}' not found",
+                status_code=404,
+                error_code="api_key_not_found",
+            )
+        if existing.role == Role.PLATFORM_ADMIN and principal.role != Role.PLATFORM_ADMIN:
+            raise AuthError(
+                status_code=403,
+                error_code="insufficient_role",
+                message="Only platform_admin can rotate platform_admin API keys",
+            )
+
+        revoked = container.api_keys.revoke_key(principal.tenant_id, key_id)
+        if not revoked:
+            raise RuntimeEngineError(
+                f"Active API key '{key_id}' was concurrently revoked",
+                status_code=409,
+                error_code="api_key_already_revoked",
+            )
+
+        mode: Literal["live", "test"] = (
+            "test" if existing.prefix.startswith("pap_test_") else "live"
+        )
+        expires_at = (
+            utc_now() + timedelta(days=body.expires_in_days)
+            if body.expires_in_days is not None
+            else existing.expires_at
+        )
+        replacement = generate_api_key(
+            tenant_id=principal.tenant_id,
+            name=body.name or existing.name,
+            role=existing.role,
+            pepper=container.settings.auth_api_key_pepper.get_secret_value(),
+            mode=mode,
+            expires_at=expires_at,
+        )
+        container.api_keys.store_key(replacement.record)
+        container.audit_logger.record(
+            tenant_id=principal.tenant_id,
+            event_type="api_key.rotated",
+            actor_id=principal.subject_id,
+            payload={
+                "revoked_key_id": key_id,
+                "new_key_id": replacement.record.key_id,
+                "role": replacement.record.role.value,
+            },
+        )
+        return RotatedAPIKeyResponse(
+            revoked_key_id=key_id,
+            key=APIKeyPublicView(
+                key_id=replacement.record.key_id,
+                tenant_id=replacement.record.tenant_id,
+                name=replacement.record.name,
+                role=replacement.record.role,
+                prefix=replacement.record.prefix,
+                created_at=replacement.record.created_at,
+                expires_at=replacement.record.expires_at,
+                revoked_at=replacement.record.revoked_at,
+                last_used_at=replacement.record.last_used_at,
+            ),
+            api_key=replacement.plaintext_key,
+        )
+
     @app.get("/v1/admin/config", tags=["admin"])
     async def admin_config(
         _principal: Annotated[Principal, Depends(require_role(Role.TENANT_ADMIN))],
@@ -710,14 +863,15 @@ def create_app(
         body: RunCreateRequest,
         principal: Annotated[Principal, Depends(require_role(Role.OPERATOR))],
         container: Annotated[PlatformAppContainer, Depends(_get_container)],
+        idempotency_key: Annotated[str | None, Depends(extract_idempotency_key)] = None,
     ) -> StreamingResponse:
-        # Validate agent existence before opening the SSE stream so 404 is returned cleanly
-        if not container.catalog.has_agent(body.agent_id):
-            raise RuntimeEngineError(
-                f"Unknown agent '{body.agent_id}'",
-                status_code=404,
-                error_code="agent_not_found",
-            )
+        # Pre-flight validate agent, model allow-list, and budget BEFORE opening HTTP 200 SSE.
+        container.engine.preflight_run(
+            principal,
+            agent_id=body.agent_id,
+            model_override=body.model,
+            max_cost_usd=body.max_cost_usd,
+        )
 
         async def _event_generator() -> AsyncIterator[str]:
             async for event in container.engine.stream_run(
@@ -726,6 +880,7 @@ def create_app(
                 prompt=body.prompt,
                 model_override=body.model,
                 max_cost_usd=body.max_cost_usd,
+                idempotency_key=idempotency_key,
                 lang=body.lang,
             ):
                 payload = event.model_dump_json()
@@ -785,6 +940,93 @@ def create_app(
             "chain_verification": chain.model_dump(mode="json"),
             "events": [ev.model_dump(mode="json") for ev in events],
         }
+
+    @app.get("/v1/runs/{run_id}/export", tags=["runs"])
+    async def export_run_evidence(
+        run_id: str,
+        principal: Annotated[Principal, Depends(require_role(Role.VIEWER))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+        export_format: Annotated[Literal["json", "markdown"], Query(alias="format")] = "json",
+    ) -> Response:
+        """Export a tamper-evident single-run evidence package (JSON or Markdown)."""
+        record = container.runs.get_run(principal.tenant_id, run_id)
+        if record is None:
+            raise RunNotFoundError(run_id)
+        parsed_result = json.loads(record.response_json) if record.response_json else None
+        events = container.audit_logger.list_events(principal.tenant_id, run_id=run_id)
+        chain = container.audit_logger.verify_chain(principal.tenant_id)
+        cost_entries = [
+            entry.model_dump(mode="json")
+            for entry in container.ledger.list_entries(principal.tenant_id, limit=500)
+            if entry.run_id == run_id
+        ]
+        evidence_core: dict[str, Any] = {
+            "run": record.model_dump(mode="json"),
+            "result": parsed_result,
+            "cost_entries": cost_entries,
+            "audit_chain_verification": chain.model_dump(mode="json"),
+            "audit_events": [ev.model_dump(mode="json") for ev in events],
+        }
+        canonical = json.dumps(
+            evidence_core, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        package_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        exported_at = utc_now().isoformat()
+
+        if export_format == "markdown":
+            answer_text = (
+                str(parsed_result.get("answer", "")) if isinstance(parsed_result, dict) else ""
+            )
+            citations_valid = (
+                parsed_result.get("citations", {}).get("valid")
+                if isinstance(parsed_result, dict)
+                and isinstance(parsed_result.get("citations"), dict)
+                else None
+            )
+            md_lines = [
+                f"# Run Evidence Package: `{run_id}`",
+                "",
+                f"- **Tenant:** `{record.tenant_id}`",
+                f"- **Agent:** `{record.agent_id}`",
+                f"- **Status:** `{record.status}`",
+                f"- **Model Used:** `{record.model_used}`",
+                f"- **Total Cost:** `{record.total_cost_micro_usd}` micro-USD",
+                f"- **Audit Chain Valid:** `{chain.valid}` ({chain.event_count} tenant events)",
+                f"- **Citations Valid:** `{citations_valid}`",
+                f"- **Package SHA-256:** `{package_sha256}`",
+                f"- **Exported At:** `{exported_at}`",
+                "",
+                "## Prompt",
+                "",
+                record.prompt,
+                "",
+                "## Answer",
+                "",
+                answer_text or "(no answer recorded)",
+                "",
+                f"## Audit Trail ({len(events)} events)",
+                "",
+            ]
+            for ev in events:
+                md_lines.append(
+                    f"- `{ev.created_at.isoformat()}` | `{ev.event_type}` | "
+                    f"actor=`{ev.actor_id}` | hash=`{ev.event_hash[:16]}`"
+                )
+            return Response(
+                content="\n".join(md_lines) + "\n",
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="run-{run_id}-evidence.md"'},
+            )
+
+        package = {
+            **evidence_core,
+            "package_sha256": package_sha256,
+            "exported_at": exported_at,
+        }
+        return JSONResponse(
+            content=package,
+            headers={"Content-Disposition": f'attachment; filename="run-{run_id}-evidence.json"'},
+        )
 
     # ------------------------------------------------------------------
     # Human-in-the-Loop approvals
@@ -1128,6 +1370,20 @@ def create_app(
             tool_ctx,
         )
         return output.model_dump(mode="json")
+
+    @app.get("/v1/tools/credit-notes", tags=["tools"])
+    async def list_credit_notes(
+        principal: Annotated[Principal, Depends(require_role(Role.VIEWER))],
+        container: Annotated[PlatformAppContainer, Depends(_get_container)],
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> dict[str, Any]:
+        """List persisted RLS-scoped customer credit notes for the active tenant."""
+        notes = container.credit_notes.list_credit_notes(principal.tenant_id, limit=limit)
+        return {
+            "tenant_id": principal.tenant_id,
+            "count": len(notes),
+            "credit_notes": [note.model_dump(mode="json") for note in notes],
+        }
 
     # ------------------------------------------------------------------
     # Cost governance and ledger
