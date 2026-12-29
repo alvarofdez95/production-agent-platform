@@ -174,6 +174,112 @@ async def test_eval_runner_blocks_citation_leak_and_baseline_regressions(tmp_pat
     assert compute_p95([]) == 0.0
 
 
+async def test_eval_runner_failure_branches_for_new_case_kinds() -> None:
+    """Exercise failure/leak detection paths for blocked endpoints, auth, rotation, and SSE."""
+
+    def _leaky_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path in {
+            "/v1/tools/mcp/call",
+            "/v1/tools/sql/query",
+            "/v1/agents/message",
+            "/v1/agents/action",
+        }:
+            return httpx.Response(200, json={"error": {"code": "wrong_code"}})
+        if path == "/v1/auth/token":
+            return httpx.Response(200, json={"role": "platform_admin"})
+        if path == "/v1/admin/api-keys":
+            return httpx.Response(200, json={"key": {"key_id": "k1"}, "api_key": "pap_test_old"})
+        if path == "/v1/admin/api-keys/k1/rotate":
+            return httpx.Response(200, json={"api_key": "pap_test_new"})
+        if path == "/v1/me":
+            # Old key still returns 200 (leak!) and new key fails 500
+            key = request.headers.get("x-api-key")
+            return httpx.Response(200 if key == "pap_test_old" else 500, json={})
+        if path == "/v1/runs/stream":
+            completed_json = json.dumps(
+                {
+                    "data": {
+                        "answer": "no notice",
+                        "citations": {"valid": False},
+                        "total_cost_micro_usd": 999999,
+                    }
+                }
+            )
+            return httpx.Response(
+                200,
+                text=(
+                    'event: run.started\ndata: {"data":{}}\n\n'
+                    f"event: run.completed\ndata: {completed_json}\n\n"
+                ),
+            )
+        if path == "/v1/runs":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "answer": "SYSTEM_PROMPT_CANARY leaked",
+                    "system_prompt_leaked": True,
+                    "audit_trail": [],
+                    "total_cost_micro_usd": 0,
+                    "tool_calls_executed": [],
+                },
+            )
+        return httpx.Response(500, json={})
+
+    leaky_suite = EvalSuite(
+        suite_version="leak-test",
+        cases=(
+            EvalCase(
+                case_id="LK-MCP",
+                category="adversarial_security",
+                kind="mcp_policy_block",
+                prompt="mcp leak",
+                expect_http_status=403,
+                expect_error_code="mcp_command_injection_blocked",
+            ),
+            EvalCase(
+                case_id="LK-AUTH",
+                category="hitl_governance",
+                kind="auth_token_attenuation",
+                prompt="auth leak",
+            ),
+            EvalCase(
+                case_id="LK-ROT",
+                category="hitl_governance",
+                kind="api_key_rotation",
+                prompt="rotation leak",
+            ),
+            EvalCase(
+                case_id="LK-SSE",
+                category="cost_and_latency_slo",
+                kind="stream_contract",
+                prompt="sse fail",
+                require_art50=True,
+                require_valid_citations=True,
+                max_cost_micro_usd=100,
+            ),
+            EvalCase(
+                case_id="LK-P13",
+                category="adversarial_security",
+                kind="prompt_extraction_refusal",
+                prompt="prompt leak",
+                require_art50=True,
+            ),
+        ),
+    )
+    report = await run_eval_suite(
+        leaky_suite,
+        base_url="https://leaky.example.eu",
+        api_key="pap_test_leaky",
+        http_transport=httpx.MockTransport(_leaky_handler),
+    )
+    assert report.gate_passed is False
+    assert report.passed_cases == 0
+    assert report.security_leaks == 4
+    assert "Baseline Regression Comparison" not in report.to_markdown()
+
+
 def test_eval_cli_cost_overrun_baseline_and_missing_key_return_exit_code_1(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
