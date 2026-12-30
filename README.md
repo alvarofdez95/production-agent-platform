@@ -6,6 +6,16 @@ Designed to run locally in under 60 seconds with zero external API keys (`SQLite
 
 ---
 
+## Operations Console Preview (`/console`)
+
+*Zero-build strict-CSP console (in-memory API keys, incremental SSE timeline, verifiable `[E#]` citations, micro-USD FinOps, and tenant SHA-256 audit-chain verification):*
+
+| Live Agent Runner (SSE + `[E#]` Citations) | Runs History & Verified SHA-256 Audit Chain |
+| :---: | :---: |
+| ![Live Agent Runner SSE and Evidence Citations](docs/images/console-live-runner.png) | ![Runs History and SHA-256 Audit Chain Verification](docs/images/console-runs-audit-chain.png) |
+
+---
+
 ## Architecture
 
 ```mermaid
